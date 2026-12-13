@@ -65,6 +65,15 @@ const TASKS_CATALOG = [
     rewardCents: 2500,
     actionUrl: 'https://invite.verychat.io/0808abdool',
     actionLabel: 'Join Partner',
+  },{
+    id: 'join_myage_app',
+    title: 'Join MyAge Partner App',
+    description: 'Launch MyAge on Telegram via the official partner link, then claim +25.00 HERT.',
+    category: 'partner',
+    mode: 'external',
+    rewardCents: 2500,
+    actionUrl: 'https://t.me/MyAgeApp?startapp=r6701186910',
+    actionLabel: 'Join Partner',
   },
   {
     id: 'link_ton_wallet',
