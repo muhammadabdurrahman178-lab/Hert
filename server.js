@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import pg from 'pg';
+import { Address, Cell, beginCell } from '@ton/core';
 
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = (
@@ -25,85 +26,258 @@ const WELCOME_BONUS_CENTS = 15000; // 150.00 HERT
 const REFERRAL_BONUS_CENTS = 5000; // 50.00 HERT
 const CHECKIN_REWARDS = [100, 150, 200, 250, 300, 400, 500];
 
+// HERT Gold Rush Game & TON USDT Payment Constants
+const GOLD_RUSH_RECEIVER_TON = 'UQBtJdIH5HsQ5_2tqhP9PmAGQEdjTiBtmi7OJbCFtE_BH_P1';
+const GOLD_RUSH_RECEIVER_RAW = '0:6d25d207e47b10e7fdadaa13fd3e60064047634e206d9a2ece25b085b44fc11f';
+const USDT_JETTON_MASTER_FRIENDLY = 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs';
+const USDT_JETTON_MASTER_RAW = '0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe';
+
+const STARTER_GAME_REWARD_CENTS = 1000; // 10.00 HERT
+const DAILY_GAME_BONUS_CENTS = 200; // 2.00 HERT
+const FREE_RUNS_PER_DAY = 3;
+const MAX_GOLD_RUSH_LEVEL = 50;
+const FREE_DAILY_CAP_CENTS = 3000; // 30.00 HERT/day
+const PREMIUM_DAILY_CAP_CENTS = 10000; // 100.00 HERT/day
+
+const GAME_PAYMENT_TIERS = [
+  {
+    id: 'tier_010',
+    name: 'Coin Spark Pack',
+    priceUsdDisplay: '$0.10',
+    amountUsdCents: 10,
+    expectedNanoUsdt: '100000',
+    bonusHertCents: 500,
+    extraRuns: 2,
+    grantsPremiumDays: 0,
+    description: 'Modest +5.00 HERT bonus and +2 extra Gold Rush plays.',
+  },
+  {
+    id: 'tier_025',
+    name: 'Miner Pouch',
+    priceUsdDisplay: '$0.25',
+    amountUsdCents: 25,
+    expectedNanoUsdt: '250000',
+    bonusHertCents: 1500,
+    extraRuns: 5,
+    grantsPremiumDays: 0,
+    description: 'Additional +15.00 HERT bonus and +5 extra Gold Rush plays.',
+  },
+  {
+    id: 'tier_050',
+    name: 'Extra Play Bundle',
+    priceUsdDisplay: '$0.50',
+    amountUsdCents: 50,
+    expectedNanoUsdt: '500000',
+    bonusHertCents: 3500,
+    extraRuns: 12,
+    grantsPremiumDays: 0,
+    description: '+12 extra Gold Rush play opportunities and +35.00 HERT bonus.',
+  },
+  {
+    id: 'tier_100',
+    name: 'Gold Rush Premium Pass',
+    priceUsdDisplay: '$1.00',
+    amountUsdCents: 100,
+    expectedNanoUsdt: '1000000',
+    bonusHertCents: 8000,
+    extraRuns: 25,
+    grantsPremiumDays: 30,
+    description: '30-day Premium Game Access (+25% coin rewards, +25 plays & +80.00 HERT).',
+  },
+];
+
+const GOLD_RUSH_CHALLENGES = [
+  {
+    id: 'collect_25_coins',
+    title: 'Gold Collector',
+    description: 'Collect 25 gold coins in Gold Rush today',
+    target: 25,
+    rewardCents: 300,
+  },
+  {
+    id: 'reach_level_3',
+    title: 'Vault Climber',
+    description: 'Reach Level 3 in a single Gold Rush run today',
+    target: 3,
+    rewardCents: 500,
+  },
+  {
+    id: 'play_3_runs',
+    title: 'Arcade Regular',
+    description: 'Complete 3 Gold Rush runs today',
+    target: 3,
+    rewardCents: 400,
+  },
+];
+
+function getUtcDayKey(ts = Date.now()) {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function getNextUtcMidnightMs(ts = Date.now()) {
+  const d = new Date(ts);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+}
+
+function getUtcWeekKey(ts = Date.now()) {
+  const d = new Date(Date.UTC(new Date(ts).getUTCFullYear(), new Date(ts).getUTCMonth(), new Date(ts).getUTCDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil((((d.getTime() - yearStart.getTime()) / 86400000) + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+function defaultGoldRushState(today = getUtcDayKey(), weekKey = getUtcWeekKey()) {
+  return {
+    starterClaimed: false,
+    dailyBonusDay: null,
+    dailyEarnedDay: today,
+    dailyEarnedCents: 0,
+    freeRunsDay: today,
+    freeRunsUsedToday: 0,
+    bonusRuns: 0,
+    premiumUntil: 0,
+    bestScore: 0,
+    totalCoins: 0,
+    weeklyKey: weekKey,
+    weeklyBestScore: 0,
+    weeklyCoins: 0,
+    dailyCoinsToday: 0,
+    dailyBestLevelToday: 0,
+    dailyRunsToday: 0,
+    claimedChallengesDay: today,
+    claimedChallenges: [],
+  };
+}
+
+function ensureGoldRush(user) {
+  const today = getUtcDayKey();
+  const weekKey = getUtcWeekKey();
+  if (!user.goldRush) {
+    user.goldRush = defaultGoldRushState(today, weekKey);
+    return user.goldRush;
+  }
+  const gr = user.goldRush;
+  if (gr.dailyEarnedDay !== today) {
+    gr.dailyEarnedDay = today;
+    gr.dailyEarnedCents = 0;
+  }
+  if (gr.freeRunsDay !== today) {
+    gr.freeRunsDay = today;
+    gr.freeRunsUsedToday = 0;
+  }
+  if (gr.weeklyKey !== weekKey) {
+    gr.weeklyKey = weekKey;
+    gr.weeklyBestScore = 0;
+    gr.weeklyCoins = 0;
+  }
+  if (gr.claimedChallengesDay !== today) {
+    gr.claimedChallengesDay = today;
+    gr.claimedChallenges = [];
+    gr.dailyCoinsToday = 0;
+    gr.dailyBestLevelToday = 0;
+    gr.dailyRunsToday = 0;
+  }
+  return gr;
+}
+
 const TASKS_CATALOG = [
   {
     id: 'join_tg_channel',
-    title: 'Follow Official HERT Community',
-    description: 'Visit and follow the official HERT community channel for ecosystem updates.',
+    title: 'Join Official HERT Channel',
+    description: 'Subscribe to @hertchannels on Telegram, then verify real channel membership.',
     category: 'social',
-    mode: 'external',
+    verificationMode: 'telegram_membership',
     rewardCents: 3500,
     actionUrl: 'https://t.me/hertchannels',
-    actionLabel: 'Join Channel',
+    targetTab: null,
+    actionLabel: 'Join & Verify',
+    requirementText: 'Must be an active member of @hertchannels',
   },
   {
     id: 'follow_x_twitter',
     title: 'Follow on X (Twitter)',
-    description: 'Follow on X for official updates and exclusive community drops.',
+    description: 'Follow the official HERT account on X and submit your @handle for review.',
     category: 'social',
-    mode: 'external',
+    verificationMode: 'proof_review',
     rewardCents: 3500,
     actionUrl: 'https://x.com/Abdurrahman2yr',
-    actionLabel: 'Follow X',
+    targetTab: null,
+    actionLabel: 'Follow & Submit Proof',
+    requirementText: 'Submit your X @username after following',
   },
   {
     id: 'join_interlink_labs',
     title: 'Join Interlink Labs',
-    description: 'Join Interlink Labs via the official invite link, then claim +25.00 HERT.',
+    description: 'Sign up at Interlink Labs via the official link and submit your registered handle for review.',
     category: 'partner',
-    mode: 'external',
+    verificationMode: 'proof_review',
     rewardCents: 2500,
     actionUrl: 'https://interlinklabs.ai/08067934296',
-    actionLabel: 'Join Partner',
+    targetTab: null,
+    actionLabel: 'Visit & Submit Proof',
+    requirementText: 'Complete partner signup and submit proof',
   },
   {
     id: 'join_verychat',
     title: 'Join Verychat',
-    description: 'Join Verychat via the official invite link, then claim +25.00 HERT.',
+    description: 'Join Verychat via the official invite link and submit your handle for review.',
     category: 'partner',
-    mode: 'external',
+    verificationMode: 'proof_review',
     rewardCents: 2500,
     actionUrl: 'https://invite.verychat.io/0808abdool',
-    actionLabel: 'Join Partner',
-  },{
+    targetTab: null,
+    actionLabel: 'Visit & Submit Proof',
+    requirementText: 'Join Verychat and submit your username',
+  },
+  {
     id: 'join_myage_app',
     title: 'Join MyAge Partner App',
-    description: 'Launch MyAge on Telegram via the official partner link, then claim +25.00 HERT.',
+    description: 'Launch MyAge on Telegram via the official partner link and submit your TG username for review.',
     category: 'partner',
-    mode: 'external',
+    verificationMode: 'proof_review',
     rewardCents: 2500,
     actionUrl: 'https://t.me/MyAgeApp?startapp=r6701186910',
-    actionLabel: 'Join Partner',
+    targetTab: null,
+    actionLabel: 'Open & Submit Proof',
+    requirementText: 'Open MyAge mini-app and submit proof',
   },
   {
     id: 'link_ton_wallet',
     title: 'Connect TON Wallet',
-    description: 'Link your non-custodial TON wallet on the Airdrop tab for TGE eligibility.',
+    description: 'Link your non-custodial TON wallet via TON Connect on the Airdrop tab.',
     category: 'milestone',
-    mode: 'milestone',
+    verificationMode: 'auto_milestone',
     rewardCents: 2000,
+    actionUrl: null,
     targetTab: 'airdrop',
     actionLabel: 'Connect Wallet',
+    requirementText: 'Requires valid TON wallet connection',
   },
   {
     id: 'complete_first_cycle',
     title: 'Complete First Mining Cycle',
-    description: 'Start mining and harvest at least one mining cycle to unlock bonus HERT.',
+    description: 'Complete and harvest a full 4-hour mining cycle to unlock this reward.',
     category: 'milestone',
-    mode: 'milestone',
+    verificationMode: 'auto_milestone',
     rewardCents: 1500,
+    actionUrl: null,
     targetTab: 'home',
     actionLabel: 'Go to Mine',
+    requirementText: 'Requires 1 completed 4-hour mining cycle',
   },
   {
     id: 'complete_first_checkin',
     title: 'First Daily Check-In',
-    description: 'Complete at least 1 daily check-in to start your 7-day reward streak.',
+    description: 'Complete your first daily check-in on the Streak calendar.',
     category: 'milestone',
-    mode: 'milestone',
+    verificationMode: 'auto_milestone',
     rewardCents: 1500,
+    actionUrl: null,
     targetTab: 'checkin',
     actionLabel: 'Check In',
+    requirementText: 'Requires at least 1 claimed Daily Check-In',
   },
 ];
 
@@ -114,6 +288,10 @@ app.use(express.json());
 const usersMap = new Map();
 const sessionsMap = new Map();
 const adminSnapshots = [];
+const gameSessionsMap = new Map();
+const gamePaymentsMap = new Map();
+const gameRewardLedger = [];
+const usedPaymentTxHashes = new Set();
 
 // Guest fallback for browser testing without Telegram initData
 const guestUser = {
@@ -124,17 +302,21 @@ const guestUser = {
   passwordHash: null,
   referralCode: 'HERT-GUEST',
   referredBy: null,
+  referralRewarded: false,
   pointsCents: WELCOME_BONUS_CENTS,
   completedCycles: 0,
   streakDay: 1,
   lastCheckIn: 0,
   lastSpinAt: 0,
   completedTasks: [],
-  initiatedTasks: {},
+  verifiedExternalTasks: [],
+  pendingTaskProofs: {},
+  rejectedTasks: {},
   friends: [],
   totalReferralPointsCents: 0,
   wallet: { connected: false, address: null, appName: null },
   miningSession: null,
+  goldRush: defaultGoldRushState(),
   createdAt: Date.now(),
 };
 usersMap.set('sandbox_guest', guestUser);
@@ -201,20 +383,42 @@ async function initAndLoadDb() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS checkin_streak INTEGER DEFAULT 1;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS last_checkin_at BIGINT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS last_spin_at BIGINT DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_rewarded BOOLEAN DEFAULT FALSE;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at_ms BIGINT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at BIGINT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_starter_claimed BOOLEAN DEFAULT FALSE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_daily_bonus_day TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_daily_earned_day TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_daily_earned_cents BIGINT DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_free_runs_day TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_free_runs_used INTEGER DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_bonus_runs INTEGER DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_premium_until BIGINT DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_best_score BIGINT DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_total_coins BIGINT DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_weekly_key TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_weekly_best_score BIGINT DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_weekly_coins BIGINT DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_claimed_challenges_day TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS gr_claimed_challenges_json TEXT;
 
       CREATE TABLE IF NOT EXISTS task_claims (
         id BIGSERIAL PRIMARY KEY,
         user_id TEXT NOT NULL,
         task_id TEXT NOT NULL,
         status TEXT NOT NULL,
-        started_at BIGINT NOT NULL,
+        submission_id TEXT,
+        proof_text TEXT,
+        reject_reason TEXT,
+        started_at BIGINT NOT NULL DEFAULT 0,
         claimed_at BIGINT,
         reward_cents BIGINT NOT NULL DEFAULT 0,
         UNIQUE(user_id, task_id)
       );
+      ALTER TABLE task_claims ADD COLUMN IF NOT EXISTS submission_id TEXT;
+      ALTER TABLE task_claims ADD COLUMN IF NOT EXISTS proof_text TEXT;
+      ALTER TABLE task_claims ADD COLUMN IF NOT EXISTS reject_reason TEXT;
 
       CREATE TABLE IF NOT EXISTS wallet_connections (
         user_id TEXT PRIMARY KEY,
@@ -243,11 +447,56 @@ async function initAndLoadDb() {
         total_points_cents BIGINT NOT NULL,
         entries_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS game_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        started_at BIGINT NOT NULL,
+        ended_at BIGINT,
+        level_reached INTEGER DEFAULT 1,
+        coins_collected INTEGER DEFAULT 0,
+        obstacles_dodged INTEGER DEFAULT 0,
+        reward_cents BIGINT DEFAULT 0,
+        duration_ms INTEGER DEFAULT 0,
+        status TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS game_payments (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        tier_id TEXT NOT NULL,
+        amount_usd_cents INTEGER NOT NULL,
+        expected_nano_usdt TEXT NOT NULL,
+        receiver_address TEXT NOT NULL,
+        usdt_master TEXT NOT NULL,
+        payment_memo TEXT NOT NULL,
+        sender_address TEXT,
+        tx_hash TEXT UNIQUE,
+        status TEXT NOT NULL,
+        bonus_hert_cents BIGINT NOT NULL DEFAULT 0,
+        bonus_runs INTEGER NOT NULL DEFAULT 0,
+        grants_premium_days INTEGER NOT NULL DEFAULT 0,
+        failure_reason TEXT,
+        created_at BIGINT NOT NULL,
+        confirmed_at BIGINT
+      );
+
+      CREATE TABLE IF NOT EXISTS game_reward_ledger (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        amount_cents BIGINT NOT NULL,
+        balance_after_cents BIGINT NOT NULL,
+        ref_id TEXT,
+        created_at BIGINT NOT NULL
+      );
     `).catch((e) => console.warn('[HERT PG] Migration notice:', e.message));
 
     const uRes = await pool.query('SELECT * FROM users');
     console.log(`[HERT PG] Restored ${uRes.rows.length} existing miners from PostgreSQL.`);
 
+    const today = getUtcDayKey();
     for (const row of uRes.rows) {
       const tid = String(row.telegram_id);
       const pc = row.points_cents != null ? Number(row.points_cents) : 0;
@@ -266,6 +515,14 @@ async function initAndLoadDb() {
           ? new Date(row.created_at).getTime()
           : Date.now();
 
+      let claimedCh = [];
+      try {
+        if (row.gr_claimed_challenges_json) {
+          const parsed = JSON.parse(row.gr_claimed_challenges_json);
+          if (Array.isArray(parsed)) claimedCh = parsed;
+        }
+      } catch {}
+
       const u = {
         id: 'user_' + tid,
         telegramId: tid,
@@ -274,23 +531,46 @@ async function initAndLoadDb() {
         passwordHash: row.password_hash || null,
         referralCode: row.referral_code || ('HERT-' + tid.slice(-4)),
         referredBy: row.referred_by ? String(row.referred_by) : null,
+        referralRewarded: Boolean(row.referral_rewarded),
         pointsCents,
         completedCycles: Number(row.completed_cycles || 0),
         streakDay: Math.max(1, Number(row.checkin_streak || 1)),
         lastCheckIn: Number.isFinite(lastCheckIn) ? lastCheckIn : 0,
         lastSpinAt: Number(row.last_spin_at || 0),
         completedTasks: [],
-        initiatedTasks: {},
+        verifiedExternalTasks: [],
+        pendingTaskProofs: {},
+        rejectedTasks: {},
         friends: [],
         totalReferralPointsCents: 0,
         wallet: { connected: false, address: null, appName: null },
         miningSession: null,
+        goldRush: {
+          starterClaimed: Boolean(row.gr_starter_claimed),
+          dailyBonusDay: row.gr_daily_bonus_day || null,
+          dailyEarnedDay: row.gr_daily_earned_day || today,
+          dailyEarnedCents: row.gr_daily_earned_day === today ? Number(row.gr_daily_earned_cents || 0) : 0,
+          freeRunsDay: row.gr_free_runs_day || today,
+          freeRunsUsedToday: row.gr_free_runs_day === today ? Number(row.gr_free_runs_used || 0) : 0,
+          bonusRuns: Number(row.gr_bonus_runs || 0),
+          premiumUntil: Number(row.gr_premium_until || 0),
+          bestScore: Number(row.gr_best_score || 0),
+          totalCoins: Number(row.gr_total_coins || 0),
+          weeklyKey: getUtcWeekKey(),
+          weeklyBestScore: row.gr_weekly_key === getUtcWeekKey() ? Number(row.gr_weekly_best_score || 0) : 0,
+          weeklyCoins: row.gr_weekly_key === getUtcWeekKey() ? Number(row.gr_weekly_coins || 0) : 0,
+          dailyCoinsToday: 0,
+          dailyBestLevelToday: 0,
+          dailyRunsToday: 0,
+          claimedChallengesDay: row.gr_claimed_challenges_day || today,
+          claimedChallenges: row.gr_claimed_challenges_day === today ? claimedCh : [],
+        },
         createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
       };
       indexUser(u);
     }
 
-    // Reconstruct invited friends from referred_by
+    // Reconstruct invited friends from referred_by (only qualified friends carry credited bonus)
     const seenUsers = new Set(usersMap.values());
     for (const u of seenUsers) {
       if (u.id === 'sandbox_guest' || !u.referredBy) continue;
@@ -299,37 +579,52 @@ async function initAndLoadDb() {
         usersMap.get('user_' + u.referredBy) ||
         usersMap.get('ref:' + String(u.referredBy).toUpperCase());
       if (inviter && inviter.id !== u.id && !inviter.friends.some((f) => f.telegramId === u.telegramId)) {
+        const isQual = Boolean(
+          u.referralRewarded || u.lastCheckIn > 0 || u.completedCycles >= 1 || (u.goldRush && u.goldRush.bestScore > 0)
+        );
+        if (isQual) u.referralRewarded = true;
         inviter.friends.push({
           telegramId: u.telegramId,
           username: u.username,
           firstName: u.firstName,
           joinedAt: u.createdAt,
+          qualified: isQual,
+          earnedCommissionCents: isQual ? REFERRAL_BONUS_CENTS : 0,
+          totalMiningCycles: u.completedCycles,
         });
-        inviter.totalReferralPointsCents += REFERRAL_BONUS_CENTS;
+        if (isQual) inviter.totalReferralPointsCents += REFERRAL_BONUS_CENTS;
       }
     }
 
-    // Restore wallets
+    // Restore wallets (validate format strictly)
     try {
       const wRes = await pool.query('SELECT * FROM wallet_connections');
       for (const w of wRes.rows) {
         const u = usersMap.get(String(w.user_id)) || usersMap.get('user_' + String(w.user_id));
-        if (u && w.ton_address) {
+        if (u && isValidTonAddress(w.ton_address)) {
           u.wallet = { connected: true, address: w.ton_address, appName: w.wallet_app_name || 'Tonkeeper' };
         }
       }
     } catch {}
 
-    // Restore claimed/started tasks
+    // Restore claimed / verified / pending / rejected tasks
     try {
       const tRes = await pool.query('SELECT * FROM task_claims');
       for (const t of tRes.rows) {
         const u = usersMap.get(String(t.user_id)) || usersMap.get('user_' + String(t.user_id));
         if (!u || !t.task_id) continue;
-        if (t.status === 'claimed' && !u.completedTasks.includes(t.task_id)) {
-          u.completedTasks.push(t.task_id);
-        } else if (t.status === 'started' && t.started_at) {
-          u.initiatedTasks[t.task_id] = Number(t.started_at);
+        if (t.status === 'claimed' || t.status === 'rewarded') {
+          if (!u.completedTasks.includes(t.task_id)) u.completedTasks.push(t.task_id);
+        } else if (t.status === 'completed') {
+          if (!u.verifiedExternalTasks.includes(t.task_id)) u.verifiedExternalTasks.push(t.task_id);
+        } else if (t.status === 'in_progress' && t.proof_text) {
+          u.pendingTaskProofs[t.task_id] = {
+            submissionId: t.submission_id || `sub_${t.task_id}_${u.telegramId}`,
+            proofText: t.proof_text,
+            submittedAt: Number(t.started_at || Date.now()),
+          };
+        } else if (t.status === 'rejected' && t.reject_reason) {
+          u.rejectedTasks[t.task_id] = t.reject_reason;
         }
       }
     } catch {}
@@ -364,6 +659,81 @@ async function initAndLoadDb() {
         });
       }
     } catch {}
+
+    // Restore game sessions, TON payments, and game reward ledger
+    try {
+      const gsRes = await pool.query('SELECT * FROM game_sessions ORDER BY started_at DESC LIMIT 1000');
+      const todayDay = getUtcDayKey();
+      for (const row of gsRes.rows) {
+        const s = {
+          id: row.id,
+          userId: String(row.user_id),
+          startedAt: Number(row.started_at),
+          endedAt: row.ended_at ? Number(row.ended_at) : null,
+          levelReached: Number(row.level_reached || 1),
+          coinsCollected: Number(row.coins_collected || 0),
+          obstaclesDodged: Number(row.obstacles_dodged || 0),
+          rewardCents: Number(row.reward_cents || 0),
+          durationMs: Number(row.duration_ms || 0),
+          status: row.status,
+        };
+        gameSessionsMap.set(s.id, s);
+        if (s.status === 'completed' && getUtcDayKey(s.startedAt) === todayDay) {
+          const u = usersMap.get(s.userId) || usersMap.get('user_' + s.userId);
+          if (u) {
+            const gr = ensureGoldRush(u);
+            gr.dailyCoinsToday += s.coinsCollected;
+            gr.dailyRunsToday += 1;
+            if (s.levelReached > gr.dailyBestLevelToday) gr.dailyBestLevelToday = s.levelReached;
+          }
+        }
+      }
+    } catch {}
+
+    try {
+      const gpRes = await pool.query('SELECT * FROM game_payments ORDER BY created_at DESC LIMIT 1000');
+      for (const row of gpRes.rows) {
+        const p = {
+          id: row.id,
+          userId: String(row.user_id),
+          tierId: row.tier_id,
+          amountUsdCents: Number(row.amount_usd_cents),
+          expectedNanoUsdt: String(row.expected_nano_usdt),
+          receiverAddress: row.receiver_address,
+          usdtMaster: row.usdt_master,
+          paymentMemo: row.payment_memo,
+          senderAddress: row.sender_address || null,
+          txHash: row.tx_hash || null,
+          status: row.status,
+          bonusHertCents: Number(row.bonus_hert_cents || 0),
+          bonusRuns: Number(row.bonus_runs || 0),
+          grantsPremiumDays: Number(row.grants_premium_days || 0),
+          failureReason: row.failure_reason || null,
+          createdAt: Number(row.created_at),
+          confirmedAt: row.confirmed_at ? Number(row.confirmed_at) : null,
+        };
+        gamePaymentsMap.set(p.id, p);
+        if (p.txHash && p.status === 'confirmed') {
+          usedPaymentTxHashes.add(String(p.txHash).toLowerCase());
+        }
+      }
+    } catch {}
+
+    try {
+      const glRes = await pool.query('SELECT * FROM game_reward_ledger ORDER BY created_at DESC LIMIT 1000');
+      for (const row of glRes.rows) {
+        gameRewardLedger.push({
+          id: row.id,
+          userId: String(row.user_id),
+          kind: row.kind,
+          title: row.title,
+          amountCents: Number(row.amount_cents || 0),
+          balanceAfterCents: Number(row.balance_after_cents || 0),
+          refId: row.ref_id || null,
+          createdAt: Number(row.created_at),
+        });
+      }
+    } catch {}
   } catch (err) {
     console.warn('[HERT PG] Load warning:', err.message);
   }
@@ -372,6 +742,7 @@ async function initAndLoadDb() {
 async function saveUserToDb(user) {
   const pool = getPgPool();
   if (!pool || user.id === 'sandbox_guest') return;
+  const gr = ensureGoldRush(user);
   try {
     await pool.query(
       `UPDATE users
@@ -387,7 +758,23 @@ async function saveUserToDb(user) {
            referral_code = COALESCE(referral_code, $9),
            password_hash = COALESCE($10, password_hash),
            referred_by = COALESCE(referred_by, $11),
-           updated_at = $12
+           updated_at = $12,
+           gr_starter_claimed = $14,
+           gr_daily_bonus_day = $15,
+           gr_daily_earned_day = $16,
+           gr_daily_earned_cents = $17,
+           gr_free_runs_day = $18,
+           gr_free_runs_used = $19,
+           gr_bonus_runs = $20,
+           gr_premium_until = $21,
+           gr_best_score = $22,
+           gr_total_coins = $23,
+           gr_claimed_challenges_day = $24,
+           gr_claimed_challenges_json = $25,
+           gr_weekly_key = $26,
+           gr_weekly_best_score = $27,
+           gr_weekly_coins = $28,
+           referral_rewarded = $29
        WHERE CAST(telegram_id AS TEXT) = $13`,
       [
         user.pointsCents,
@@ -403,13 +790,29 @@ async function saveUserToDb(user) {
         user.referredBy && /^\d+$/.test(user.referredBy) ? user.referredBy : null,
         Date.now(),
         user.telegramId,
+        gr.starterClaimed,
+        gr.dailyBonusDay,
+        gr.dailyEarnedDay,
+        gr.dailyEarnedCents,
+        gr.freeRunsDay,
+        gr.freeRunsUsedToday,
+        gr.bonusRuns,
+        gr.premiumUntil,
+        gr.bestScore,
+        gr.totalCoins,
+        gr.claimedChallengesDay,
+        JSON.stringify(gr.claimedChallenges),
+        gr.weeklyKey,
+        gr.weeklyBestScore,
+        gr.weeklyCoins,
+        Boolean(user.referralRewarded),
       ]
     );
   } catch (err) {
     try {
       await pool.query(
-        'UPDATE users SET points = $1 WHERE CAST(telegram_id AS TEXT) = $2',
-        [Math.floor(user.pointsCents / 100), user.telegramId]
+        'UPDATE users SET points = $1, points_cents = $2 WHERE CAST(telegram_id AS TEXT) = $3',
+        [Math.floor(user.pointsCents / 100), user.pointsCents, user.telegramId]
       );
     } catch {}
   }
@@ -508,7 +911,7 @@ function findInviterByCode(rawCode) {
   return null;
 }
 
-async function creditReferral(user, rawCode, persistUser = true) {
+async function linkReferral(user, rawCode, persistUser = true) {
   if (!user || user.id === 'sandbox_guest' || user.referredBy || !rawCode) return null;
   const inviter = findInviterByCode(rawCode);
   if (!inviter || inviter.telegramId === user.telegramId) return null;
@@ -516,18 +919,62 @@ async function creditReferral(user, rawCode, persistUser = true) {
   if (inviter.friends.some((f) => f.telegramId === user.telegramId)) return null;
 
   user.referredBy = inviter.telegramId;
-  user.pointsCents += REFERRAL_BONUS_CENTS;
-  inviter.pointsCents += REFERRAL_BONUS_CENTS;
-  inviter.totalReferralPointsCents += REFERRAL_BONUS_CENTS;
   inviter.friends.unshift({
     telegramId: user.telegramId,
     username: user.username,
     firstName: user.firstName,
     joinedAt: Date.now(),
+    qualified: false,
+    earnedCommissionCents: 0,
+    totalMiningCycles: user.completedCycles,
   });
-  await saveUserToDb(inviter);
+  await checkAndCreditReferralQualification(user);
   if (persistUser) await saveUserToDb(user);
   return inviter;
+}
+
+async function checkAndCreditReferralQualification(user) {
+  if (!user || user.id === 'sandbox_guest' || !user.referredBy || user.referralRewarded) return null;
+  const gr = ensureGoldRush(user);
+  const hasQualifyingActivity =
+    user.lastCheckIn > 0 ||
+    user.completedCycles >= 1 ||
+    gr.dailyRunsToday >= 1 ||
+    gr.bestScore > 0;
+  if (!hasQualifyingActivity) return null;
+
+  user.referralRewarded = true;
+  user.pointsCents += REFERRAL_BONUS_CENTS;
+  await recordGameRewardLedger(user, 'referral_bonus', 'Verified Referral Welcome Bonus (+50.00 HERT)', REFERRAL_BONUS_CENTS, user.referredBy);
+  await saveUserToDb(user);
+
+  const inviter =
+    usersMap.get(user.referredBy) ||
+    usersMap.get('user_' + user.referredBy) ||
+    usersMap.get('ref:' + String(user.referredBy).toUpperCase());
+  if (inviter && inviter.id !== user.id) {
+    inviter.pointsCents += REFERRAL_BONUS_CENTS;
+    inviter.totalReferralPointsCents += REFERRAL_BONUS_CENTS;
+    const friendRow = inviter.friends.find((f) => f.telegramId === user.telegramId);
+    if (friendRow) {
+      friendRow.qualified = true;
+      friendRow.earnedCommissionCents = (friendRow.earnedCommissionCents || 0) + REFERRAL_BONUS_CENTS;
+      friendRow.totalMiningCycles = user.completedCycles;
+    } else {
+      inviter.friends.unshift({
+        telegramId: user.telegramId,
+        username: user.username,
+        firstName: user.firstName,
+        joinedAt: user.createdAt || Date.now(),
+        qualified: true,
+        earnedCommissionCents: REFERRAL_BONUS_CENTS,
+        totalMiningCycles: user.completedCycles,
+      });
+    }
+    await recordGameRewardLedger(inviter, 'referral_bonus', `Qualified Referral Bonus: ${user.firstName} (+50.00 HERT)`, REFERRAL_BONUS_CENTS, user.telegramId);
+    await saveUserToDb(inviter);
+  }
+  return inviter || null;
 }
 
 async function resolveUserFromReq(req) {
@@ -547,7 +994,7 @@ async function resolveUserFromReq(req) {
       if (tg.firstName && user.firstName === 'Miner') { user.firstName = tg.firstName; changed = true; }
       if (changed) { indexUser(user); void saveUserToDb(user); }
       if (startCode && !user.referredBy) {
-        await creditReferral(user, startCode, true);
+        await linkReferral(user, startCode, true);
       }
       return user;
     }
@@ -561,22 +1008,26 @@ async function resolveUserFromReq(req) {
       passwordHash: null,
       referralCode: 'HERT-' + tg.telegramId.slice(-4),
       referredBy: null,
+      referralRewarded: false,
       pointsCents: WELCOME_BONUS_CENTS,
       completedCycles: 0,
       streakDay: 1,
       lastCheckIn: 0,
       lastSpinAt: 0,
       completedTasks: [],
-      initiatedTasks: {},
+      verifiedExternalTasks: [],
+      pendingTaskProofs: {},
+      rejectedTasks: {},
       friends: [],
       totalReferralPointsCents: 0,
       wallet: { connected: false, address: null, appName: null },
       miningSession: null,
+      goldRush: defaultGoldRushState(),
       createdAt: Date.now(),
     };
 
     if (startCode) {
-      await creditReferral(user, startCode, false);
+      await linkReferral(user, startCode, false);
     }
 
     indexUser(user);
@@ -592,7 +1043,7 @@ async function resolveUserFromReq(req) {
     if (uid && usersMap.has(uid)) {
       const webUser = usersMap.get(uid);
       if (hdrStartParam && !webUser.referredBy) {
-        await creditReferral(webUser, hdrStartParam, true);
+        await linkReferral(webUser, hdrStartParam, true);
       }
       return webUser;
     }
@@ -603,7 +1054,8 @@ async function resolveUserFromReq(req) {
 
 function buildPayload(user) {
   const now = Date.now();
-  const effectiveRate = BASE_RATE_CENTS_HR + Math.min(10, user.friends.length) * REF_BOOST_CENTS_HR;
+  const qualifiedRefs = (user.friends || []).filter((f) => f.qualified).length;
+  const effectiveRate = BASE_RATE_CENTS_HR + Math.min(10, qualifiedRefs) * REF_BOOST_CENTS_HR;
 
   let activeSession = null;
   if (user.miningSession) {
@@ -613,6 +1065,7 @@ function buildPayload(user) {
     const ratio = Math.min(1, elapsed / total);
     const rate = user.miningSession.rateCentsPerHour || effectiveRate;
     const accruedCents = Math.floor((rate * (total / 3600000)) * ratio);
+    const isComplete = elapsed >= total;
     activeSession = {
       startedAt: user.miningSession.startedAt,
       endsAt: user.miningSession.endsAt,
@@ -620,36 +1073,49 @@ function buildPayload(user) {
       remainingMs,
       progressPercent: Math.min(100, (elapsed / total) * 100),
       accruedCents,
-      canClaim: elapsed >= 60000,
-      unlockRemainingSec: Math.max(0, Math.ceil((60000 - elapsed) / 1000)),
+      canClaim: isComplete,
+      isComplete,
+      unlockRemainingSec: Math.max(0, Math.ceil(remainingMs / 1000)),
     };
   }
 
   const canCheckIn = user.lastCheckIn === 0 || (now - user.lastCheckIn >= 24 * 3600000);
   const canSpin = user.lastSpinAt === 0 || (now - user.lastSpinAt >= 24 * 3600000);
 
-  const tasks = TASKS_CATALOG.map((t) => {
-    const claimed = user.completedTasks.includes(t.id);
-    let status = claimed ? 'claimed' : 'available';
-    let waitSec = 0;
+  const verifiedList = user.verifiedExternalTasks || [];
+  const pendingProofs = user.pendingTaskProofs || {};
+  const rejectedMap = user.rejectedTasks || {};
 
-    if (!claimed) {
+  const tasks = TASKS_CATALOG.map((t) => {
+    const rewarded = user.completedTasks.includes(t.id);
+    const pendingProof = pendingProofs[t.id] || null;
+    const rejectReason = rejectedMap[t.id] || null;
+    let status = 'locked';
+
+    if (rewarded) {
+      status = 'rewarded';
+    } else if (t.verificationMode === 'auto_milestone') {
       if (t.id === 'link_ton_wallet') {
-        status = user.wallet.connected ? 'ready_to_claim' : 'available';
+        status = user.wallet.connected && isValidTonAddress(user.wallet.address) ? 'completed' : 'locked';
       } else if (t.id === 'complete_first_cycle') {
-        status = user.completedCycles >= 1 ? 'ready_to_claim' : 'available';
+        status = user.completedCycles >= 1 ? 'completed' : 'locked';
       } else if (t.id === 'complete_first_checkin') {
-        status = user.lastCheckIn > 0 ? 'ready_to_claim' : 'available';
-      } else if (user.initiatedTasks[t.id]) {
-        const diff = now - user.initiatedTasks[t.id];
-        if (diff >= 8000) status = 'ready_to_claim';
-        else {
-          status = 'verifying';
-          waitSec = Math.ceil((8000 - diff) / 1000);
-        }
+        status = user.lastCheckIn > 0 ? 'completed' : 'locked';
       }
+    } else if (verifiedList.includes(t.id)) {
+      status = 'completed';
+    } else if (pendingProof) {
+      status = 'in_progress';
+    } else {
+      status = 'locked';
     }
-    return { ...t, status, waitSec };
+
+    return {
+      ...t,
+      status,
+      proofSubmitted: pendingProof ? pendingProof.proofText : null,
+      rejectReason,
+    };
   });
 
   const checklist = [
@@ -695,6 +1161,7 @@ function buildPayload(user) {
       telegramDeepLink: `https://t.me/${BOT_USERNAME}?start=${user.referralCode}`,
       webInviteLink: `${PUBLIC_WEBAPP_URL}/?ref=${user.referralCode}`,
       invitedCount: user.friends.length,
+      qualifiedCount: qualifiedRefs,
       totalReferralPointsCents: user.totalReferralPointsCents,
       friends: user.friends,
     },
@@ -748,10 +1215,11 @@ app.get('/api/dashboard', async (req, res) => {
 app.post('/api/mining/start', async (req, res) => {
   const user = await resolveUserFromReq(req);
   if (user.miningSession && user.miningSession.endsAt > Date.now()) {
-    return res.json(buildPayload(user));
+    return res.status(400).json({ error: 'A mining cycle is already running. Complete it before starting another.' });
   }
   const now = Date.now();
-  const rate = BASE_RATE_CENTS_HR + Math.min(10, user.friends.length) * REF_BOOST_CENTS_HR;
+  const qualifiedRefs = (user.friends || []).filter((f) => f.qualified).length;
+  const rate = BASE_RATE_CENTS_HR + Math.min(10, qualifiedRefs) * REF_BOOST_CENTS_HR;
   user.miningSession = { startedAt: now, endsAt: now + CYCLE_MS, rateCentsPerHour: rate };
 
   const pool = getPgPool();
@@ -764,7 +1232,7 @@ app.post('/api/mining/start', async (req, res) => {
   res.json(buildPayload(user));
 });
 
-// Mining Harvest
+// Mining Harvest (strictly requires full 4h cycle completion)
 app.post('/api/mining/claim', async (req, res) => {
   const user = await resolveUserFromReq(req);
   if (!user.miningSession) {
@@ -772,12 +1240,12 @@ app.post('/api/mining/claim', async (req, res) => {
   }
   const now = Date.now();
   const elapsed = Math.max(0, now - user.miningSession.startedAt);
-  if (elapsed < 60000) {
-    return res.status(400).json({ error: 'Mine for at least 60 seconds before harvesting.' });
-  }
   const total = Math.max(60000, user.miningSession.endsAt - user.miningSession.startedAt);
-  const ratio = Math.min(1, elapsed / total);
-  const earnedCents = Math.max(10, Math.floor((user.miningSession.rateCentsPerHour * (total / 3600000)) * ratio));
+  if (elapsed < total) {
+    const remMins = Math.ceil((total - elapsed) / 60000);
+    return res.status(400).json({ error: `Mining cycle in progress (${remMins}m remaining). Complete the 4-hour cycle before harvesting.` });
+  }
+  const earnedCents = Math.max(100, Math.floor(user.miningSession.rateCentsPerHour * (total / 3600000)));
 
   user.pointsCents += earnedCents;
   user.completedCycles += 1;
@@ -790,11 +1258,13 @@ app.post('/api/mining/claim', async (req, res) => {
       [now, earnedCents, user.telegramId]
     ).catch(() => {});
   }
+  await recordGameRewardLedger(user, 'mining_harvest', `4h Mining Cycle Harvest (+${(earnedCents / 100).toFixed(2)} HERT)`, earnedCents, String(now));
   await saveUserToDb(user);
+  await checkAndCreditReferralQualification(user);
   res.json({ ...buildPayload(user), earnedCents });
 });
 
-// Daily Check-In
+// Daily Check-In (strict 24h cooldown)
 app.post('/api/checkin/claim', async (req, res) => {
   const user = await resolveUserFromReq(req);
   const now = Date.now();
@@ -805,11 +1275,13 @@ app.post('/api/checkin/claim', async (req, res) => {
   user.pointsCents += reward;
   user.lastCheckIn = now;
   user.streakDay = user.streakDay < 7 ? user.streakDay + 1 : 1;
+  await recordGameRewardLedger(user, 'daily_checkin', `Daily Check-In Reward (+${(reward / 100).toFixed(2)} HERT)`, reward, getUtcDayKey(now));
   await saveUserToDb(user);
+  await checkAndCreditReferralQualification(user);
   res.json({ ...buildPayload(user), rewardCents: reward });
 });
 
-// Daily Lucky Wheel
+// Daily Lucky Wheel (strict 24h cooldown)
 app.post('/api/lucky-spin', async (req, res) => {
   const user = await resolveUserFromReq(req);
   const now = Date.now();
@@ -827,94 +1299,128 @@ app.post('/api/lucky-spin', async (req, res) => {
   const won = prizes[Math.floor(Math.random() * prizes.length)];
   user.pointsCents += won.cents;
   user.lastSpinAt = now;
+  await recordGameRewardLedger(user, 'lucky_spin', `Lucky Wheel: ${won.label}`, won.cents, getUtcDayKey(now));
   await saveUserToDb(user);
   res.json({ ...buildPayload(user), wonCents: won.cents, label: won.label });
 });
 
-// Tasks: Start External Visit Verification
-app.post('/api/tasks/:id/start', async (req, res) => {
+async function persistTaskClaimDb({ user, taskId, status, submissionId, proofText, rejectReason, startedAt, claimedAt, rewardCents }) {
+  const pool = getPgPool();
+  if (!pool || user.id === 'sandbox_guest') return;
+  await pool.query(
+    `INSERT INTO task_claims (user_id, task_id, status, submission_id, proof_text, reject_reason, started_at, claimed_at, reward_cents)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT (user_id, task_id)
+     DO UPDATE SET status = EXCLUDED.status,
+                   submission_id = COALESCE(EXCLUDED.submission_id, task_claims.submission_id),
+                   proof_text = COALESCE(EXCLUDED.proof_text, task_claims.proof_text),
+                   reject_reason = EXCLUDED.reject_reason,
+                   claimed_at = COALESCE(EXCLUDED.claimed_at, task_claims.claimed_at),
+                   reward_cents = GREATEST(task_claims.reward_cents, EXCLUDED.reward_cents)`,
+    [user.telegramId, taskId, status, submissionId || null, proofText || null, rejectReason || null, startedAt || 0, claimedAt || null, rewardCents || 0]
+  ).catch(() => {});
+}
+
+// Tasks: Real backend verification (Telegram getChatMember + milestone re-check)
+app.post('/api/tasks/:id/verify', async (req, res) => {
   const user = await resolveUserFromReq(req);
   const taskId = req.params.id;
-  const now = Date.now();
-  if (!user.initiatedTasks[taskId]) {
-    user.initiatedTasks[taskId] = now;
-    const pool = getPgPool();
-    if (pool && user.id !== 'sandbox_guest') {
-      await pool.query(
-        "INSERT INTO task_claims (user_id, task_id, status, started_at) VALUES ($1, $2, 'started', $3) ON CONFLICT (user_id, task_id) DO NOTHING",
-        [user.telegramId, taskId, now]
-      ).catch(() => {});
+  if (user.completedTasks.includes(taskId)) {
+    return res.status(400).json({ error: 'Task reward already claimed.' });
+  }
+  if (taskId === 'join_tg_channel') {
+    if (!BOT_TOKEN || !/^\d+$/.test(user.telegramId)) {
+      return res.status(400).json({ error: 'Open inside Telegram (@HERTCoinBot) after joining @hertchannels, or submit your @username for review.' });
+    }
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent('@hertchannels')}&user_id=${encodeURIComponent(user.telegramId)}`);
+      const j = await r.json();
+      const st = j && j.result && j.result.status;
+      if (j && j.ok && (st === 'member' || st === 'administrator' || st === 'creator')) {
+        if (!user.verifiedExternalTasks.includes(taskId)) user.verifiedExternalTasks.push(taskId);
+        delete user.pendingTaskProofs[taskId];
+        delete user.rejectedTasks[taskId];
+        await persistTaskClaimDb({ user, taskId, status: 'completed', startedAt: Date.now() });
+        return res.json({ ok: true, verified: true, message: 'Membership verified! Click Claim Reward.', payload: buildPayload(user) });
+      }
+      return res.status(400).json({ error: 'Membership in @hertchannels not detected yet. Join the channel and retry.' });
+    } catch {
+      return res.status(502).json({ error: 'Unable to contact Telegram verification right now.' });
     }
   }
-  res.json(buildPayload(user));
+  const payload = buildPayload(user);
+  const taskItem = payload.tasks.find((t) => t.id === taskId);
+  if (!taskItem) return res.status(404).json({ error: 'Task not found.' });
+  if (taskItem.status === 'completed') {
+    return res.json({ ok: true, verified: true, message: 'Task verified! Click Claim Reward.', payload });
+  }
+  return res.status(400).json({ error: taskItem.requirementText || 'Task requirement not completed yet.' });
 });
 
-// Tasks: Claim Reward (strict verification)
+// Tasks: Submit proof for manual review (0 instant coins; enters in_progress queue)
+app.post('/api/tasks/:id/submit-proof', async (req, res) => {
+  const user = await resolveUserFromReq(req);
+  const taskId = req.params.id;
+  const proof = typeof req.body?.proof === 'string' ? req.body.proof.trim() : '';
+  if (user.completedTasks.includes(taskId)) return res.status(400).json({ error: 'Task reward already claimed.' });
+  if (proof.length < 3 || proof.length > 160) return res.status(400).json({ error: 'Enter a valid handle, ID, or profile link (3-160 chars).' });
+  const reviewable = ['join_tg_channel', 'follow_x_twitter', 'join_interlink_labs', 'join_verychat', 'join_myage_app'];
+  if (!reviewable.includes(taskId)) return res.status(400).json({ error: 'This task verifies automatically when its milestone is reached.' });
+
+  const now = Date.now();
+  const submissionId = `sub_${taskId}_${user.telegramId}_${now}`;
+  user.pendingTaskProofs[taskId] = { submissionId, proofText: proof, submittedAt: now };
+  delete user.rejectedTasks[taskId];
+  await persistTaskClaimDb({ user, taskId, status: 'in_progress', submissionId, proofText: proof, rejectReason: null, startedAt: now });
+  res.json({ ok: true, payload: buildPayload(user), message: 'Proof submitted for verification review. Claim unlocks once approved.' });
+});
+
+// Tasks: Claim Reward (strictly requires server status === 'completed')
 app.post('/api/tasks/:id/claim', async (req, res) => {
   const user = await resolveUserFromReq(req);
   const taskId = req.params.id;
   const task = TASKS_CATALOG.find((t) => t.id === taskId);
   if (!task) return res.status(404).json({ error: 'Task not found.' });
-  if (user.completedTasks.includes(taskId)) {
-    return res.status(400).json({ error: 'Task reward already claimed.' });
-  }
+  if (user.completedTasks.includes(taskId)) return res.status(400).json({ error: 'Task reward already claimed.' });
 
-  if (taskId === 'link_ton_wallet' && !user.wallet.connected) {
-    return res.status(400).json({ error: 'Connect your TON Wallet on the Airdrop tab first.' });
-  }
-  if (taskId === 'complete_first_cycle' && user.completedCycles < 1) {
-    return res.status(400).json({ error: 'Complete at least one mining cycle first.' });
-  }
-  if (taskId === 'complete_first_checkin' && user.lastCheckIn <= 0) {
-    return res.status(400).json({ error: 'Complete your Daily Check-In first.' });
-  }
-  if (task.mode === 'external') {
-    const startedAt = user.initiatedTasks[taskId];
-    if (!startedAt) {
-      return res.status(400).json({ error: 'Open the quest link first before claiming.' });
-    }
-    const elapsed = Date.now() - startedAt;
-    if (elapsed < 8000) {
-      return res.status(400).json({
-        error: `Verifying completion... wait ${Math.ceil((8000 - elapsed) / 1000)}s.`,
-      });
-    }
+  const payload = buildPayload(user);
+  const item = payload.tasks.find((t) => t.id === taskId);
+  if (!item || item.status !== 'completed') {
+    return res.status(400).json({
+      error: item && item.status === 'in_progress'
+        ? `Quest in progress: ${item.requirementText || 'awaiting verification'}`
+        : `Quest locked: ${item ? item.requirementText : 'complete requirement first'}`,
+    });
   }
 
   const now = Date.now();
   user.completedTasks.push(taskId);
+  user.verifiedExternalTasks = user.verifiedExternalTasks.filter((id) => id !== taskId);
   user.pointsCents += task.rewardCents;
-
-  const pool = getPgPool();
-  if (pool && user.id !== 'sandbox_guest') {
-    await pool.query(
-      `INSERT INTO task_claims (user_id, task_id, status, started_at, claimed_at, reward_cents)
-       VALUES ($1, $2, 'claimed', $3, $3, $4)
-       ON CONFLICT (user_id, task_id) DO UPDATE SET status = 'claimed', claimed_at = $3, reward_cents = $4`,
-      [user.telegramId, taskId, now, task.rewardCents]
-    ).catch(() => {});
-  }
+  await persistTaskClaimDb({ user, taskId, status: 'rewarded', claimedAt: now, rewardCents: task.rewardCents });
+  await recordGameRewardLedger(user, 'task_reward', `Quest Reward: ${task.title} (+${(task.rewardCents / 100).toFixed(2)} HERT)`, task.rewardCents, taskId);
   await saveUserToDb(user);
   res.json(buildPayload(user));
 });
 
-// Referrals: Apply Invite Code (+50.00 HERT)
+// Referrals: Apply Invite Code (links code; +50.00 HERT unlocks after qualifying activity)
 app.post('/api/referrals/apply', async (req, res) => {
   const user = await resolveUserFromReq(req);
   const code = String(req.body?.referralCode || '').trim().toUpperCase();
   if (!code) return res.status(400).json({ error: 'Please enter a valid invite code.' });
   if (user.referredBy) return res.status(400).json({ error: 'Invite code already applied.' });
-  if (code === user.referralCode.toUpperCase()) {
-    return res.status(400).json({ error: 'You cannot use your own referral code.' });
-  }
+  if (code === user.referralCode.toUpperCase()) return res.status(400).json({ error: 'You cannot use your own referral code.' });
 
   const inviter = findInviterByCode(code);
-  if (!inviter || inviter.telegramId === user.telegramId) {
-    return res.status(404).json({ error: 'Referral code not found.' });
-  }
+  if (!inviter || inviter.telegramId === user.telegramId) return res.status(404).json({ error: 'Referral code not found.' });
 
-  await creditReferral(user, code, true);
-  res.json({ ...buildPayload(user), message: '+50.00 HERT referral bonus credited!' });
+  await linkReferral(user, code, true);
+  res.json({
+    ...buildPayload(user),
+    message: user.referralRewarded
+      ? '+50.00 HERT Referral Bonus unlocked!'
+      : 'Invite code linked! Complete 1st Check-In, Mining Cycle, or Gold Rush round to unlock +50.00 HERT.',
+  });
 });
 
 // Wallet Connect / Disconnect
@@ -922,8 +1428,8 @@ app.post('/api/wallet/connect', async (req, res) => {
   const user = await resolveUserFromReq(req);
   const address = String(req.body?.address || '').trim();
   const appName = String(req.body?.walletAppName || 'TON Wallet').trim();
-  if (!/^(UQ|EQ|kQ|0Q)[A-Za-z0-9_-]{46}$/.test(address) && !/^0:[a-fA-F0-9]{64}$/.test(address)) {
-    return res.status(400).json({ error: 'Please connect a valid TON wallet address (starts with UQ or EQ, 48 characters).' });
+  if (!isValidTonAddress(address)) {
+    return res.status(400).json({ error: 'Invalid TON wallet address. Please connect via TON Connect.' });
   }
   user.wallet = { connected: true, address, appName };
   const pool = getPgPool();
@@ -967,22 +1473,26 @@ app.post('/api/auth/create-password', async (req, res) => {
       passwordHash: hashPassword(password),
       referralCode: 'HERT-' + tid.slice(-4),
       referredBy: null,
+      referralRewarded: false,
       pointsCents: WELCOME_BONUS_CENTS,
       completedCycles: 0,
       streakDay: 1,
       lastCheckIn: 0,
       lastSpinAt: 0,
       completedTasks: [],
-      initiatedTasks: {},
+      verifiedExternalTasks: [],
+      pendingTaskProofs: {},
+      rejectedTasks: {},
       friends: [],
       totalReferralPointsCents: 0,
       wallet: { connected: false, address: null, appName: null },
       miningSession: null,
+      goldRush: defaultGoldRushState(),
       createdAt: Date.now(),
     };
     const hdrStartParam = String(req.headers['x-start-param'] || '').trim() || null;
     if (hdrStartParam) {
-      await creditReferral(user, hdrStartParam, false);
+      await linkReferral(user, hdrStartParam, false);
     }
     indexUser(user);
     await insertNewUserToDb(user);
@@ -1018,6 +1528,869 @@ app.post('/api/auth/login', async (req, res) => {
   res.json({ ok: true, token, payload: buildPayload(user) });
 });
 
+// --- HERT GOLD RUSH GAME & TON NETWORK USDT VERIFIER ---
+
+function isValidTonAddress(addr) {
+  if (!addr || typeof addr !== 'string') return false;
+  const clean = addr.trim();
+  if (!clean || clean.includes('...') || clean.includes('Sample')) return false;
+  try {
+    Address.parse(clean);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeTonAddressToRaw(addr) {
+  if (!addr || typeof addr !== 'string') return null;
+  const clean = addr.trim();
+  if (!clean || clean.includes('...')) return null;
+  try {
+    return Address.parse(clean).toRawString().toLowerCase();
+  } catch {
+    if (/^-?\d+:[0-9a-fA-F]{64}$/.test(clean)) return clean.toLowerCase();
+    return null;
+  }
+}
+
+function extractTonTxHash(input) {
+  if (!input || typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const hexMatch = trimmed.match(/([0-9a-fA-F]{64})/);
+  if (hexMatch) return hexMatch[1].toLowerCase();
+  const tail = (trimmed.split('/').pop() || trimmed).split('?')[0].trim();
+  if (/^[A-Za-z0-9+/_-]{43,44}={0,2}$/.test(tail)) {
+    try {
+      const buf = Buffer.from(tail.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+      if (buf.length === 32) return buf.toString('hex').toLowerCase();
+    } catch {}
+  }
+  return null;
+}
+
+function extractMsgHashFromBoc(bocBase64) {
+  if (!bocBase64 || typeof bocBase64 !== 'string') return null;
+  const trimmed = bocBase64.trim();
+  if (!trimmed) return null;
+  try {
+    const cell = Cell.fromBase64(trimmed);
+    return cell.hash().toString('hex').toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function generatePaymentMemo(telegramId) {
+  const suffix = String(telegramId || '0000').slice(-4).replace(/[^A-Za-z0-9]/g, '0') || '0000';
+  return `HERT-GR-${suffix}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
+function tonApiHeaders() {
+  const h = { Accept: 'application/json' };
+  if (process.env.TONAPI_KEY) h['Authorization'] = 'Bearer ' + String(process.env.TONAPI_KEY).trim();
+  return h;
+}
+
+function tonCenterHeaders() {
+  const h = { Accept: 'application/json' };
+  if (process.env.TONCENTER_API_KEY) h['X-API-Key'] = String(process.env.TONCENTER_API_KEY).trim();
+  return h;
+}
+
+async function fetchJsonWithTimeout(url, headers) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(url, { headers, signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function lookupSenderUsdtJettonWallet(senderAddress) {
+  if (!isValidTonAddress(senderAddress)) {
+    return { ok: false, error: 'Connected TON wallet address is invalid. Please reconnect via TON Connect.' };
+  }
+  const normalizedSender = Address.parse(senderAddress).toString({ bounceable: false, urlSafe: true });
+
+  const tonApiRes = await fetchJsonWithTimeout(
+    `https://tonapi.io/v2/accounts/${encodeURIComponent(normalizedSender)}/jettons/${encodeURIComponent(USDT_JETTON_MASTER_FRIENDLY)}`,
+    tonApiHeaders()
+  );
+  if (tonApiRes && tonApiRes.wallet_address && tonApiRes.wallet_address.address) {
+    try {
+      const jettonWalletAddress = Address.parse(tonApiRes.wallet_address.address).toString({ bounceable: true, urlSafe: true });
+      const bal = tonApiRes.balance != null ? BigInt(String(tonApiRes.balance)) : null;
+      return { ok: true, jettonWalletAddress, balanceNano: bal };
+    } catch {}
+  }
+
+  const tcRes = await fetchJsonWithTimeout(
+    `https://toncenter.com/api/v3/jetton/wallets?owner_address=${encodeURIComponent(normalizedSender)}&jetton_master=${encodeURIComponent(USDT_JETTON_MASTER_FRIENDLY)}&limit=1`,
+    tonCenterHeaders()
+  );
+  if (tcRes && Array.isArray(tcRes.jetton_wallets) && tcRes.jetton_wallets.length > 0) {
+    const jw = tcRes.jetton_wallets[0];
+    if (jw && jw.address) {
+      try {
+        const jettonWalletAddress = Address.parse(jw.address).toString({ bounceable: true, urlSafe: true });
+        const bal = jw.balance != null ? BigInt(String(jw.balance)) : null;
+        return { ok: true, jettonWalletAddress, balanceNano: bal };
+      } catch {}
+    }
+  }
+
+  return {
+    ok: false,
+    error: 'No USDT (TON) Jetton wallet found for your connected TON wallet yet. Fund your connected wallet with USDT on the TON network and try again.',
+  };
+}
+
+async function buildTonConnectUsdtPaymentTx({ senderAddress, expectedNanoUsdt, paymentMemo }) {
+  const walletLookup = await lookupSenderUsdtJettonWallet(senderAddress);
+  if (!walletLookup.ok) return walletLookup;
+
+  const neededNano = BigInt(expectedNanoUsdt);
+  if (walletLookup.balanceNano !== null && walletLookup.balanceNano < neededNano) {
+    return {
+      ok: false,
+      error: `Insufficient USDT balance on TON. Need ${(Number(neededNano) / 1e6).toFixed(2)} USDT, wallet holds ${(Number(walletLookup.balanceNano) / 1e6).toFixed(2)} USDT.`,
+    };
+  }
+
+  const forwardComment = beginCell().storeUint(0, 32).storeStringTail(paymentMemo).endCell();
+  const jettonTransferBody = beginCell()
+    .storeUint(0x0f8a7ea5, 32)
+    .storeUint(0n, 64)
+    .storeCoins(neededNano)
+    .storeAddress(Address.parse(GOLD_RUSH_RECEIVER_TON))
+    .storeAddress(Address.parse(senderAddress))
+    .storeBit(false)
+    .storeCoins(1n)
+    .storeBit(true)
+    .storeRef(forwardComment)
+    .endCell();
+
+  return {
+    ok: true,
+    tonConnectTx: {
+      validUntil: Math.floor(Date.now() / 1000) + 600,
+      messages: [
+        {
+          address: walletLookup.jettonWalletAddress,
+          amount: '55000000',
+          payload: jettonTransferBody.toBoc().toString('base64'),
+        },
+      ],
+    },
+  };
+}
+
+function sanitizePaymentOrderForClient(order) {
+  return {
+    id: order.id,
+    tierId: order.tierId,
+    amountUsdCents: order.amountUsdCents,
+    expectedNanoUsdt: order.expectedNanoUsdt,
+    usdtMaster: order.usdtMaster,
+    paymentMemo: order.paymentMemo,
+    senderAddress: order.senderAddress,
+    txHash: order.txHash,
+    status: order.status,
+    bonusHertCents: order.bonusHertCents,
+    bonusRuns: order.bonusRuns,
+    grantsPremiumDays: order.grantsPremiumDays,
+    failureReason: order.failureReason,
+    createdAt: order.createdAt,
+    confirmedAt: order.confirmedAt,
+    tonConnectTx: order.status === 'confirmed' ? undefined : order.tonConnectTx,
+  };
+}
+
+function extractTransfersFromTonApiEvent(ev) {
+  const out = [];
+  if (!ev || typeof ev !== 'object') return out;
+  const txHash = extractTonTxHash(ev.event_id) || String(ev.event_id || '').toLowerCase();
+  const timestampMs = Number(ev.timestamp || 0) * 1000;
+  const actions = Array.isArray(ev.actions) ? ev.actions : [];
+  for (const act of actions) {
+    if (!act || act.type !== 'JettonTransfer' || !act.JettonTransfer) continue;
+    const jt = act.JettonTransfer;
+    const masterRaw = normalizeTonAddressToRaw(jt.jetton && jt.jetton.address);
+    const recipientRaw = normalizeTonAddressToRaw(jt.recipient && jt.recipient.address);
+    const senderRaw = normalizeTonAddressToRaw(jt.sender && jt.sender.address);
+    if (!masterRaw || !recipientRaw) continue;
+    let amountNano = 0n;
+    try { amountNano = BigInt(String(jt.amount || '0')); } catch { amountNano = 0n; }
+    out.push({
+      txHash,
+      timestampMs,
+      jettonMasterRaw: masterRaw,
+      recipientRaw,
+      senderRaw,
+      amountNano,
+      comment: String(jt.comment || '').trim(),
+      aborted: act.status !== 'ok' || Boolean(ev.in_progress),
+    });
+  }
+  return out;
+}
+
+async function verifyUsdtPaymentOnTon({ order, bocInput, usedTxHashes }) {
+  const msgHashFromBoc = extractMsgHashFromBoc(bocInput) || order.bocHash || null;
+  if (bocInput && String(bocInput).trim() && !msgHashFromBoc) {
+    return {
+      outcome: 'failed',
+      reason: 'Invalid TON Connect transaction proof received from wallet.',
+    };
+  }
+
+  const lookupHashes = new Set();
+  if (msgHashFromBoc) {
+    lookupHashes.add(msgHashFromBoc);
+    const trace = await fetchJsonWithTimeout(
+      `https://tonapi.io/v2/traces/${encodeURIComponent(msgHashFromBoc)}`,
+      tonApiHeaders()
+    );
+    if (trace && trace.transaction) {
+      if (trace.transaction.hash) lookupHashes.add(String(trace.transaction.hash).toLowerCase());
+      if (trace.transaction.aborted) {
+        return { outcome: 'failed', reason: 'Transaction was aborted on the TON blockchain.' };
+      }
+    }
+  }
+
+  const candidates = [];
+  for (const h of lookupHashes) {
+    const ev = await fetchJsonWithTimeout(`https://tonapi.io/v2/events/${encodeURIComponent(h)}`, tonApiHeaders());
+    if (ev && !ev.error) candidates.push(...extractTransfersFromTonApiEvent(ev));
+  }
+  const acct = await fetchJsonWithTimeout(
+    `https://tonapi.io/v2/accounts/${encodeURIComponent(GOLD_RUSH_RECEIVER_TON)}/events?limit=25`,
+    tonApiHeaders()
+  );
+  if (acct && Array.isArray(acct.events)) {
+    for (const ev of acct.events) candidates.push(...extractTransfersFromTonApiEvent(ev));
+  }
+  const tc = await fetchJsonWithTimeout(
+    `https://toncenter.com/api/v3/jetton/transfers?owner_address=${encodeURIComponent(GOLD_RUSH_RECEIVER_TON)}&jetton_master=${encodeURIComponent(USDT_JETTON_MASTER_FRIENDLY)}&direction=in&limit=25`,
+    tonCenterHeaders()
+  );
+  if (tc && Array.isArray(tc.jetton_transfers)) {
+    for (const tr of tc.jetton_transfers) {
+      const txHash = extractTonTxHash(tr.transaction_hash) || '';
+      const masterRaw = normalizeTonAddressToRaw(tr.jetton_master);
+      const recipientRaw = normalizeTonAddressToRaw(tr.destination);
+      const senderRaw = normalizeTonAddressToRaw(tr.source);
+      if (!txHash || !masterRaw || !recipientRaw) continue;
+      let amountNano = 0n;
+      try { amountNano = BigInt(String(tr.amount || '0')); } catch { amountNano = 0n; }
+      const comment = String((tr.decoded_forward_payload && tr.decoded_forward_payload.text) || tr.forward_payload_comment || '').trim();
+      candidates.push({
+        txHash,
+        timestampMs: Number(tr.transaction_now || 0) * 1000,
+        jettonMasterRaw: masterRaw,
+        recipientRaw,
+        senderRaw,
+        amountNano,
+        comment,
+        aborted: Boolean(tr.transaction_aborted),
+      });
+    }
+  }
+
+  const expectedNano = BigInt(order.expectedNanoUsdt);
+  const minTimestampMs = order.createdAt - 120000;
+  const orderSenderRaw = normalizeTonAddressToRaw(order.senderAddress);
+  const memoUpper = order.paymentMemo.toUpperCase();
+
+  if (lookupHashes.size > 0) {
+    const directMatches = candidates.filter((c) => lookupHashes.has(c.txHash));
+    for (const c of directMatches) {
+      if (c.aborted) return { outcome: 'failed', reason: 'USDT Jetton transfer failed on TON.' };
+      if (c.jettonMasterRaw !== USDT_JETTON_MASTER_RAW) {
+        return { outcome: 'failed', reason: 'Invalid token: only official USDT Jetton on TON network is accepted.' };
+      }
+      if (c.recipientRaw !== GOLD_RUSH_RECEIVER_RAW) {
+        return { outcome: 'failed', reason: 'Transaction recipient does not match the official HERT USDT receiver.' };
+      }
+      if (c.amountNano < expectedNano) {
+        return { outcome: 'failed', reason: `Insufficient USDT received (${(Number(c.amountNano) / 1e6).toFixed(2)} USDT). Expected ${(Number(expectedNano) / 1e6).toFixed(2)} USDT.` };
+      }
+      if (c.timestampMs > 0 && c.timestampMs < minTimestampMs) {
+        return { outcome: 'failed', reason: 'Transaction predates this payment order.' };
+      }
+      if (usedTxHashes.has(c.txHash)) {
+        return { outcome: 'failed', reason: 'Duplicate transaction rejected: this payment was already credited.' };
+      }
+      return { outcome: 'confirmed', txHash: c.txHash, senderAddress: c.senderRaw };
+    }
+  }
+
+  for (const c of candidates) {
+    if (!c.txHash || usedTxHashes.has(c.txHash) || c.aborted) continue;
+    if (c.jettonMasterRaw !== USDT_JETTON_MASTER_RAW) continue;
+    if (c.recipientRaw !== GOLD_RUSH_RECEIVER_RAW) continue;
+    if (c.timestampMs > 0 && c.timestampMs < minTimestampMs) continue;
+    if (c.amountNano < expectedNano) continue;
+    const commentMatches = c.comment.toUpperCase().includes(memoUpper);
+    const senderMatches = Boolean(orderSenderRaw && c.senderRaw === orderSenderRaw);
+    if (commentMatches || (senderMatches && !c.comment)) {
+      return { outcome: 'confirmed', txHash: c.txHash, senderAddress: c.senderRaw };
+    }
+  }
+
+  return {
+    outcome: 'pending',
+    reason: 'Waiting for TON blockchain confirmation (usually 10-30 seconds)...',
+  };
+}
+
+async function recordGameRewardLedger(user, kind, title, amountCents, refId) {
+  const entry = {
+    id: `grl_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    userId: user.telegramId,
+    kind,
+    title,
+    amountCents,
+    balanceAfterCents: user.pointsCents,
+    refId: refId || null,
+    createdAt: Date.now(),
+  };
+  gameRewardLedger.unshift(entry);
+  const pool = getPgPool();
+  if (pool && user.id !== 'sandbox_guest') {
+    await pool.query(
+      `INSERT INTO game_reward_ledger (id, user_id, kind, title, amount_cents, balance_after_cents, ref_id, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [entry.id, entry.userId, entry.kind, entry.title, entry.amountCents, entry.balanceAfterCents, entry.refId, entry.createdAt]
+    ).catch(() => {});
+  }
+}
+
+function buildGamePayload(user) {
+  const now = Date.now();
+  const today = getUtcDayKey(now);
+  const gr = ensureGoldRush(user);
+  const isPremium = gr.premiumUntil > now;
+  const freeRunsLeftToday = Math.max(0, FREE_RUNS_PER_DAY - gr.freeRunsUsedToday);
+  const dailyCapCents = isPremium ? PREMIUM_DAILY_CAP_CENTS : FREE_DAILY_CAP_CENTS;
+  const dailyRemainingCents = Math.max(0, dailyCapCents - gr.dailyEarnedCents);
+
+  const challenges = GOLD_RUSH_CHALLENGES.map((def) => {
+    let progress = 0;
+    if (def.id === 'collect_25_coins') progress = gr.dailyCoinsToday;
+    else if (def.id === 'reach_level_3') progress = gr.dailyBestLevelToday;
+    else if (def.id === 'play_3_runs') progress = gr.dailyRunsToday;
+    return {
+      id: def.id,
+      title: def.title,
+      description: def.description,
+      target: def.target,
+      progress: Math.min(def.target, progress),
+      rewardCents: def.rewardCents,
+      completed: progress >= def.target,
+      claimed: gr.claimedChallenges.includes(def.id),
+    };
+  });
+
+  const uniqueUsers = Array.from(new Set(usersMap.values())).filter((u) => u.id !== 'sandbox_guest' || u.id === user.id);
+  const leaderboard = uniqueUsers
+    .map((u) => ({ u, gr: ensureGoldRush(u) }))
+    .filter(({ u, gr: g }) => g.weeklyBestScore > 0 || u.telegramId === user.telegramId)
+    .sort((a, b) => b.gr.weeklyBestScore - a.gr.weeklyBestScore || b.gr.weeklyCoins - a.gr.weeklyCoins)
+    .slice(0, 25)
+    .map(({ u, gr: g }, idx) => ({
+      rank: idx + 1,
+      telegramId: u.telegramId,
+      username: u.username,
+      firstName: u.firstName || u.username || 'Miner',
+      bestScore: g.weeklyBestScore,
+      totalCoins: g.weeklyCoins,
+      isPremium: g.premiumUntil > now,
+    }));
+
+  const allTimeLeaderboard = uniqueUsers
+    .map((u) => ({ u, gr: ensureGoldRush(u) }))
+    .filter(({ u, gr: g }) => g.bestScore > 0 || g.totalCoins > 0 || u.telegramId === user.telegramId)
+    .sort((a, b) => b.gr.bestScore - a.gr.bestScore || b.gr.totalCoins - a.gr.totalCoins)
+    .slice(0, 25)
+    .map(({ u, gr: g }, idx) => ({
+      rank: idx + 1,
+      telegramId: u.telegramId,
+      username: u.username,
+      firstName: u.firstName || u.username || 'Miner',
+      bestScore: g.bestScore,
+      totalCoins: g.totalCoins,
+      isPremium: g.premiumUntil > now,
+    }));
+
+  const payments = Array.from(gamePaymentsMap.values())
+    .filter((p) => p.userId === user.telegramId)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 20)
+    .map(sanitizePaymentOrderForClient);
+
+  const rewardHistory = gameRewardLedger
+    .filter((l) => l.userId === user.telegramId)
+    .slice(0, 30);
+
+  const recentSessions = Array.from(gameSessionsMap.values())
+    .filter((s) => s.userId === user.telegramId && s.status === 'completed')
+    .sort((a, b) => (b.endedAt || b.startedAt) - (a.endedAt || a.startedAt))
+    .slice(0, 15);
+
+  return {
+    game: {
+      starterClaimed: gr.starterClaimed,
+      starterRewardCents: STARTER_GAME_REWARD_CENTS,
+      dailyBonusClaimedToday: gr.dailyBonusDay === today,
+      dailyBonusRewardCents: DAILY_GAME_BONUS_CENTS,
+      freeRunsPerDay: FREE_RUNS_PER_DAY,
+      freeRunsUsedToday: gr.freeRunsUsedToday,
+      freeRunsLeftToday,
+      bonusRunsRemaining: gr.bonusRuns,
+      totalRunsAvailable: freeRunsLeftToday + gr.bonusRuns,
+      nextResetAtUtcMs: getNextUtcMidnightMs(now),
+      dailyEarnedCentsToday: gr.dailyEarnedCents,
+      dailyCapCents,
+      dailyRemainingCents,
+      bestScore: gr.bestScore,
+      weeklyBestScore: gr.weeklyBestScore,
+      totalCoins: gr.totalCoins,
+      maxLevel: MAX_GOLD_RUSH_LEVEL,
+      isPremium,
+      premiumUntil: isPremium ? gr.premiumUntil : null,
+    },
+    weeklyKey: gr.weeklyKey,
+    challenges,
+    leaderboard,
+    allTimeLeaderboard,
+    paymentTiers: GAME_PAYMENT_TIERS,
+    payments,
+    rewardHistory,
+    recentSessions,
+    usdtMaster: USDT_JETTON_MASTER_FRIENDLY,
+    networkOnlyLabel: 'USDT on TON Network ONLY',
+  };
+}
+
+app.get('/api/game/state', async (req, res) => {
+  const user = await resolveUserFromReq(req);
+  res.json(buildGamePayload(user));
+});
+
+app.post('/api/game/claim-starter', async (_req, res) => {
+  return res.status(400).json({
+    error: 'Starter reward (+10.00 HERT) is awarded automatically after your first Gold Rush run.',
+  });
+});
+
+app.post('/api/game/claim-daily-bonus', async (_req, res) => {
+  return res.status(400).json({
+    error: 'Daily Gold Rush bonus (+2.00 HERT) unlocks automatically when you play a real run.',
+  });
+});
+
+app.post('/api/game/start', async (req, res) => {
+  const user = await resolveUserFromReq(req);
+  const gr = ensureGoldRush(user);
+  const freeLeft = Math.max(0, FREE_RUNS_PER_DAY - gr.freeRunsUsedToday);
+  if (freeLeft + gr.bonusRuns <= 0) {
+    return res.status(400).json({
+      error: `Daily Limit Reached (${FREE_RUNS_PER_DAY}/${FREE_RUNS_PER_DAY} free plays used today and 0 purchased plays remaining). Free attempts reset at 00:00 UTC.`,
+    });
+  }
+
+  const now = Date.now();
+  const pool = getPgPool();
+  for (const prev of gameSessionsMap.values()) {
+    if (prev.userId === user.telegramId && prev.status === 'active') {
+      prev.status = 'abandoned';
+      prev.endedAt = now;
+      if (pool && user.id !== 'sandbox_guest') {
+        await pool.query("UPDATE game_sessions SET status = 'abandoned', ended_at = $1 WHERE id = $2", [now, prev.id]).catch(() => {});
+      }
+    }
+  }
+
+  const sessionId = `gr_${now}_${crypto.randomBytes(4).toString('hex')}`;
+  const session = {
+    id: sessionId,
+    userId: user.telegramId,
+    startedAt: now,
+    endedAt: null,
+    levelReached: 1,
+    coinsCollected: 0,
+    obstaclesDodged: 0,
+    rewardCents: 0,
+    durationMs: 0,
+    status: 'active',
+  };
+  gameSessionsMap.set(sessionId, session);
+  if (pool && user.id !== 'sandbox_guest') {
+    await pool.query("INSERT INTO game_sessions (id, user_id, started_at, status) VALUES ($1, $2, $3, 'active')", [sessionId, user.telegramId, now]).catch(() => {});
+  }
+  res.json({ ok: true, sessionId, gameState: buildGamePayload(user) });
+});
+
+app.post('/api/game/abandon', async (req, res) => {
+  const user = await resolveUserFromReq(req);
+  const { sessionId } = req.body || {};
+  const now = Date.now();
+  const pool = getPgPool();
+  if (sessionId && typeof sessionId === 'string') {
+    const session = gameSessionsMap.get(sessionId);
+    if (session && session.userId === user.telegramId && session.status === 'active') {
+      session.status = 'abandoned';
+      session.endedAt = now;
+      if (pool && user.id !== 'sandbox_guest') {
+        await pool.query("UPDATE game_sessions SET status = 'abandoned', ended_at = $1 WHERE id = $2", [now, sessionId]).catch(() => {});
+      }
+    }
+  }
+  res.json({ ok: true, gameState: buildGamePayload(user) });
+});
+
+app.post('/api/game/finish', async (req, res) => {
+  const user = await resolveUserFromReq(req);
+  const gr = ensureGoldRush(user);
+  const { sessionId, coinsCollected, chestsCollected, maxCombo, levelReached, obstaclesDodged, durationMs, outcome } = req.body || {};
+  if (!sessionId || typeof sessionId !== 'string') return res.status(400).json({ error: 'Missing game sessionId.' });
+  const session = gameSessionsMap.get(sessionId);
+  if (!session || session.userId !== user.telegramId) return res.status(404).json({ error: 'Game session not found.' });
+  if (session.status !== 'active') return res.status(400).json({ error: 'This game session has already been settled or closed.' });
+
+  const freeLeft = Math.max(0, FREE_RUNS_PER_DAY - gr.freeRunsUsedToday);
+  if (freeLeft + gr.bonusRuns <= 0) {
+    session.status = 'abandoned';
+    session.endedAt = Date.now();
+    return res.status(400).json({
+      error: `Daily Limit Reached (${FREE_RUNS_PER_DAY}/${FREE_RUNS_PER_DAY} free plays used today).`,
+    });
+  }
+
+  const now = Date.now();
+  const today = getUtcDayKey(now);
+  const realElapsedMs = Math.max(0, now - session.startedAt);
+  const coins = Math.max(0, Math.floor(Number(coinsCollected || 0)));
+  const chests = Math.max(0, Math.min(25, Math.floor(Number(chestsCollected || 0))));
+  const bestCombo = Math.max(0, Math.min(250, Math.floor(Number(maxCombo || 0))));
+  const level = Math.max(1, Math.min(MAX_GOLD_RUSH_LEVEL, Math.floor(Number(levelReached || 1))));
+  const dodged = Math.max(0, Math.floor(Number(obstaclesDodged || 0)));
+
+  const maxPlausibleCoins = Math.max(8, Math.ceil((realElapsedMs / 1000) * 3.5) + chests * 5 + 6);
+  const maxPlausibleChests = Math.max(2, Math.ceil(realElapsedMs / 5000) + 1);
+  if (coins > maxPlausibleCoins || chests > maxPlausibleChests || (coins > 4 && realElapsedMs < 2000)) {
+    session.status = 'rejected';
+    session.endedAt = now;
+    const pool = getPgPool();
+    if (pool && user.id !== 'sandbox_guest') {
+      await pool.query("UPDATE game_sessions SET status = 'rejected', ended_at = $1 WHERE id = $2", [now, sessionId]).catch(() => {});
+    }
+    return res.status(400).json({ error: 'Invalid gameplay telemetry detected. Reward rejected.' });
+  }
+
+  session.status = 'completed';
+  session.endedAt = now;
+  session.coinsCollected = coins;
+  session.levelReached = level;
+  session.obstaclesDodged = dodged;
+  session.durationMs = Math.min(realElapsedMs, Math.max(0, Math.floor(Number(durationMs || realElapsedMs))) + 2000);
+
+  if (freeLeft > 0) gr.freeRunsUsedToday += 1;
+  else if (gr.bonusRuns > 0) gr.bonusRuns -= 1;
+
+  const isPremium = gr.premiumUntil > now;
+  const coinRewardCents = coins * (isPremium ? 12 : 10);
+  const levelBonusCents = level > 1 ? Math.min(800, Math.floor((level - 1) * (level + 1) * 12)) : 0;
+  const comboBonusCents = bestCombo >= 5 ? Math.min(200, Math.floor(bestCombo / 5) * 20) : 0;
+  const rawRewardCents = coinRewardCents + levelBonusCents + comboBonusCents;
+  const dailyCapCents = isPremium ? PREMIUM_DAILY_CAP_CENTS : FREE_DAILY_CAP_CENTS;
+  const creditedRunCents = Math.min(rawRewardCents, Math.max(0, dailyCapCents - gr.dailyEarnedCents));
+
+  session.rewardCents = creditedRunCents;
+  gr.dailyEarnedCents += creditedRunCents;
+  gr.totalCoins += coins;
+  gr.weeklyCoins += coins;
+  gr.dailyCoinsToday += coins;
+  gr.dailyRunsToday += 1;
+  if (level > gr.dailyBestLevelToday) gr.dailyBestLevelToday = level;
+  const runScore = coins * 10 + (level - 1) * 50 + dodged * 2 + bestCombo * 5 + chests * 50;
+  if (runScore > gr.bestScore) gr.bestScore = runScore;
+  if (runScore > gr.weeklyBestScore) gr.weeklyBestScore = runScore;
+
+  let totalAutoCreditedCents = creditedRunCents;
+  let starterBonusCents = 0;
+
+  if (creditedRunCents > 0) {
+    user.pointsCents += creditedRunCents;
+    await recordGameRewardLedger(user, 'game_run', `Gold Rush ${outcome === 'victory' ? 'Victory ' : ''}Lv.${level} (${coins} coins)`, creditedRunCents, sessionId);
+  }
+
+  // Automatic Starter Reward (+10.00 HERT) unlocked strictly by playing a real run
+  const playedMeaningfully = coins >= 1 || dodged >= 1 || realElapsedMs >= 3000;
+  if (!gr.starterClaimed && playedMeaningfully) {
+    gr.starterClaimed = true;
+    starterBonusCents = STARTER_GAME_REWARD_CENTS;
+    totalAutoCreditedCents += starterBonusCents;
+    user.pointsCents += starterBonusCents;
+    await recordGameRewardLedger(user, 'starter_bonus', 'Gold Rush First-Play Starter Reward (+10.00 HERT)', starterBonusCents, 'starter');
+  }
+
+  // Automatic Daily Play Bonus (+2.00 HERT) on first real run of the UTC day
+  if (gr.dailyBonusDay !== today && playedMeaningfully) {
+    gr.dailyBonusDay = today;
+    const dailyBonusCents = Math.min(DAILY_GAME_BONUS_CENTS, Math.max(0, dailyCapCents - gr.dailyEarnedCents));
+    if (dailyBonusCents > 0) {
+      gr.dailyEarnedCents += dailyBonusCents;
+      totalAutoCreditedCents += dailyBonusCents;
+      user.pointsCents += dailyBonusCents;
+      await recordGameRewardLedger(user, 'daily_login', `Gold Rush Daily Play Bonus (${today})`, dailyBonusCents, today);
+    }
+  }
+
+  // Auto-settle any daily challenges achieved during this verified run
+  for (const def of GOLD_RUSH_CHALLENGES) {
+    if (gr.claimedChallenges.includes(def.id)) continue;
+    let progress = 0;
+    if (def.id === 'collect_25_coins') progress = gr.dailyCoinsToday;
+    else if (def.id === 'reach_level_3') progress = gr.dailyBestLevelToday;
+    else if (def.id === 'play_3_runs') progress = gr.dailyRunsToday;
+    if (progress >= def.target) {
+      gr.claimedChallenges.push(def.id);
+      const chBonus = Math.min(def.rewardCents, Math.max(0, dailyCapCents - gr.dailyEarnedCents));
+      if (chBonus > 0) {
+        gr.dailyEarnedCents += chBonus;
+        totalAutoCreditedCents += chBonus;
+        user.pointsCents += chBonus;
+        await recordGameRewardLedger(user, 'daily_challenge', `Challenge Auto-Reward: ${def.title}`, chBonus, `${gr.claimedChallengesDay}:${def.id}`);
+      }
+    }
+  }
+
+  const pool = getPgPool();
+  if (pool && user.id !== 'sandbox_guest') {
+    await pool.query(
+      "UPDATE game_sessions SET ended_at = $1, level_reached = $2, coins_collected = $3, obstacles_dodged = $4, reward_cents = $5, duration_ms = $6, status = 'completed' WHERE id = $7",
+      [now, level, coins, dodged, totalAutoCreditedCents, session.durationMs, sessionId]
+    ).catch(() => {});
+  }
+  await saveUserToDb(user);
+  if (playedMeaningfully) {
+    await checkAndCreditReferralQualification(user);
+  }
+  const capNote = rawRewardCents > creditedRunCents ? ' (Daily reward cap reached — coins still count toward weekly leaderboard!)' : '';
+  res.json({
+    ok: true,
+    rewardCents: totalAutoCreditedCents,
+    runRewardCents: creditedRunCents,
+    starterBonusCents,
+    runScore,
+    gameState: buildGamePayload(user),
+    payload: buildPayload(user),
+    message: totalAutoCreditedCents > 0
+      ? `Run saved! +${(totalAutoCreditedCents / 100).toFixed(2)} HERT added to your balance.${starterBonusCents > 0 ? ' (Includes +10.00 HERT starter bonus!)' : ''}${capNote}`
+      : `Run saved!${capNote}`,
+  });
+});
+
+app.post('/api/game/challenges/:id/claim', async (_req, res) => {
+  return res.status(400).json({
+    error: 'Challenge bonuses are credited automatically when reached during Gold Rush gameplay.',
+  });
+});
+
+app.post('/api/game/payments/create', async (req, res) => {
+  const user = await resolveUserFromReq(req);
+  const { tierId, senderAddress } = req.body || {};
+  const tier = GAME_PAYMENT_TIERS.find((t) => t.id === tierId);
+  if (!tier) return res.status(400).json({ error: 'Invalid payment tier selected.' });
+
+  const resolvedSender =
+    typeof senderAddress === 'string' && senderAddress.trim()
+      ? senderAddress.trim()
+      : user.wallet && user.wallet.connected && user.wallet.address
+        ? user.wallet.address
+        : '';
+
+  if (!isValidTonAddress(resolvedSender)) {
+    return res.status(400).json({
+      error: 'TON wallet not connected. Please connect Tonkeeper or a compatible TON wallet before paying.',
+    });
+  }
+
+  const paymentMemo = generatePaymentMemo(user.telegramId);
+  const txBuild = await buildTonConnectUsdtPaymentTx({
+    senderAddress: resolvedSender,
+    expectedNanoUsdt: tier.expectedNanoUsdt,
+    paymentMemo,
+  });
+  if (!txBuild.ok) return res.status(400).json({ error: txBuild.error });
+
+  const now = Date.now();
+  const order = {
+    id: `pay_${now}_${crypto.randomBytes(4).toString('hex')}`,
+    userId: user.telegramId,
+    tierId: tier.id,
+    amountUsdCents: tier.amountUsdCents,
+    expectedNanoUsdt: tier.expectedNanoUsdt,
+    receiverAddress: GOLD_RUSH_RECEIVER_TON,
+    usdtMaster: USDT_JETTON_MASTER_FRIENDLY,
+    paymentMemo,
+    senderAddress: resolvedSender,
+    txHash: null,
+    bocHash: null,
+    status: 'waiting_approval',
+    bonusHertCents: tier.bonusHertCents,
+    bonusRuns: tier.extraRuns,
+    grantsPremiumDays: tier.grantsPremiumDays,
+    failureReason: null,
+    createdAt: now,
+    confirmedAt: null,
+    tonConnectTx: txBuild.tonConnectTx,
+  };
+  gamePaymentsMap.set(order.id, order);
+  const pool = getPgPool();
+  if (pool && user.id !== 'sandbox_guest') {
+    await pool.query(
+      `INSERT INTO game_payments (id, user_id, tier_id, amount_usd_cents, expected_nano_usdt, receiver_address, usdt_master, payment_memo, sender_address, status, bonus_hert_cents, bonus_runs, grants_premium_days, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'waiting_approval',$10,$11,$12,$13)`,
+      [order.id, order.userId, order.tierId, order.amountUsdCents, order.expectedNanoUsdt, order.receiverAddress, order.usdtMaster, order.paymentMemo, order.senderAddress, order.bonusHertCents, order.bonusRuns, order.grantsPremiumDays, order.createdAt]
+    ).catch(() => {});
+  }
+  res.json({ ok: true, payment: sanitizePaymentOrderForClient(order), gameState: buildGamePayload(user) });
+});
+
+app.post('/api/game/payments/cancel', async (req, res) => {
+  const user = await resolveUserFromReq(req);
+  const { orderId, reason } = req.body || {};
+  if (!orderId || typeof orderId !== 'string') return res.status(400).json({ error: 'Missing payment orderId.' });
+  const order = gamePaymentsMap.get(orderId);
+  if (!order || order.userId !== user.telegramId) return res.status(404).json({ error: 'Payment order not found.' });
+  if (order.status === 'confirmed') return res.status(400).json({ error: 'Confirmed payment cannot be cancelled.' });
+
+  order.status = 'failed';
+  order.failureReason =
+    typeof reason === 'string' && reason.trim()
+      ? reason.trim()
+      : 'Transaction cancelled or rejected in connected wallet.';
+  order.tonConnectTx = null;
+
+  const pool = getPgPool();
+  if (pool && user.id !== 'sandbox_guest') {
+    await pool.query("UPDATE game_payments SET status = 'failed', failure_reason = $1 WHERE id = $2", [order.failureReason, order.id]).catch(() => {});
+  }
+  res.json({ ok: true, payment: sanitizePaymentOrderForClient(order), gameState: buildGamePayload(user) });
+});
+
+app.post('/api/game/payments/verify', async (req, res) => {
+  const user = await resolveUserFromReq(req);
+  const { orderId, boc } = req.body || {};
+  if (!orderId || typeof orderId !== 'string') return res.status(400).json({ error: 'Missing payment orderId.' });
+  const order = gamePaymentsMap.get(orderId);
+  if (!order || order.userId !== user.telegramId) return res.status(404).json({ error: 'Payment order not found.' });
+  if (order.status === 'confirmed') {
+    return res.json({ ok: true, status: 'confirmed', message: 'Payment already confirmed.', payment: sanitizePaymentOrderForClient(order), gameState: buildGamePayload(user), payload: buildPayload(user) });
+  }
+  if (order.status === 'failed') {
+    return res.status(400).json({ error: order.failureReason || 'This payment order failed or was cancelled.', status: 'failed', payment: sanitizePaymentOrderForClient(order), gameState: buildGamePayload(user) });
+  }
+
+  const pool = getPgPool();
+  if (typeof boc === 'string' && boc.trim()) {
+    const extractedBocHash = extractMsgHashFromBoc(boc);
+    if (!extractedBocHash) {
+      order.status = 'failed';
+      order.failureReason = 'Invalid TON Connect transaction BOC returned by wallet.';
+      if (pool && user.id !== 'sandbox_guest') {
+        await pool.query("UPDATE game_payments SET status = 'failed', failure_reason = $1 WHERE id = $2", [order.failureReason, order.id]).catch(() => {});
+      }
+      return res.status(400).json({ error: order.failureReason, status: 'failed', payment: sanitizePaymentOrderForClient(order), gameState: buildGamePayload(user) });
+    }
+    order.bocHash = extractedBocHash;
+    order.status = 'pending';
+    if (pool && user.id !== 'sandbox_guest') {
+      await pool.query("UPDATE game_payments SET status = 'pending' WHERE id = $1", [order.id]).catch(() => {});
+    }
+  } else if (order.status === 'waiting_approval' && !order.bocHash) {
+    return res.status(400).json({
+      error: 'Waiting for wallet approval. Complete or cancel the transaction in your connected TON wallet.',
+      status: 'waiting_approval',
+      payment: sanitizePaymentOrderForClient(order),
+      gameState: buildGamePayload(user),
+    });
+  }
+
+  const result = await verifyUsdtPaymentOnTon({ order, bocInput: typeof boc === 'string' ? boc : null, usedTxHashes: usedPaymentTxHashes });
+
+  if (result.outcome === 'pending') {
+    order.status = 'pending';
+    order.failureReason = null;
+    return res.json({ ok: false, status: 'pending', message: result.reason || 'Pending TON confirmation.', payment: sanitizePaymentOrderForClient(order), gameState: buildGamePayload(user) });
+  }
+  if (result.outcome === 'failed' || !result.txHash) {
+    order.status = 'failed';
+    order.failureReason = result.reason || 'On-chain USDT verification failed.';
+    if (pool && user.id !== 'sandbox_guest') {
+      await pool.query("UPDATE game_payments SET status = 'failed', failure_reason = $1 WHERE id = $2", [order.failureReason, order.id]).catch(() => {});
+    }
+    return res.status(400).json({ error: order.failureReason, status: 'failed', payment: sanitizePaymentOrderForClient(order), gameState: buildGamePayload(user) });
+  }
+
+  const confirmedHash = result.txHash.toLowerCase();
+  if (usedPaymentTxHashes.has(confirmedHash)) {
+    order.status = 'failed';
+    order.failureReason = 'Duplicate transaction rejected.';
+    return res.status(400).json({ error: order.failureReason, status: 'failed', payment: sanitizePaymentOrderForClient(order), gameState: buildGamePayload(user) });
+  }
+
+  usedPaymentTxHashes.add(confirmedHash);
+  const now = Date.now();
+  order.status = 'confirmed';
+  order.txHash = confirmedHash;
+  order.senderAddress = result.senderAddress || order.senderAddress;
+  order.confirmedAt = now;
+  order.failureReason = null;
+  order.tonConnectTx = null;
+
+  const gr = ensureGoldRush(user);
+  user.pointsCents += order.bonusHertCents;
+  gr.bonusRuns += order.bonusRuns;
+  if (order.grantsPremiumDays > 0) {
+    gr.premiumUntil = Math.max(now, gr.premiumUntil || 0) + order.grantsPremiumDays * 24 * 60 * 60 * 1000;
+  }
+
+  if (pool && user.id !== 'sandbox_guest') {
+    await pool.query(
+      "UPDATE game_payments SET status = 'confirmed', tx_hash = $1, sender_address = COALESCE($2, sender_address), confirmed_at = $3, failure_reason = NULL WHERE id = $4",
+      [order.txHash, order.senderAddress, order.confirmedAt, order.id]
+    ).catch(() => {});
+  }
+  await recordGameRewardLedger(
+    user,
+    'paid_bonus',
+    `TON USDT Bonus ($${(order.amountUsdCents / 100).toFixed(2)}): +${(order.bonusHertCents / 100).toFixed(2)} HERT & +${order.bonusRuns} Plays`,
+    order.bonusHertCents,
+    order.id
+  );
+  await saveUserToDb(user);
+  res.json({
+    ok: true,
+    status: 'confirmed',
+    message: `TON USDT confirmed! Credited +${(order.bonusHertCents / 100).toFixed(2)} HERT & +${order.bonusRuns} plays.`,
+    payment: sanitizePaymentOrderForClient(order),
+    gameState: buildGamePayload(user),
+    payload: buildPayload(user),
+  });
+});
+
 // Admin Auth Helper
 function isAdminAuthorized(req) {
   const token = String(req.headers['x-admin-key'] || req.headers['x-admin-token'] || req.query.token || '').trim();
@@ -1036,6 +2409,26 @@ app.get('/api/admin/dashboard', async (req, res) => {
   const totalTonWalletsConnectedCount = uniqueUsers.filter((u) => u.wallet.connected).length;
   const activeMiners24hCount = uniqueUsers.filter((u) => u.miningSession !== null || (Date.now() - u.lastCheckIn < 24 * 3600000)).length;
 
+  const pendingTaskClaims = [];
+  for (const u of uniqueUsers) {
+    const proofs = u.pendingTaskProofs || {};
+    for (const [taskId, proof] of Object.entries(proofs)) {
+      const def = TASKS_CATALOG.find((t) => t.id === taskId);
+      pendingTaskClaims.push({
+        submissionId: proof.submissionId,
+        telegramId: u.telegramId,
+        username: u.username,
+        firstName: u.firstName,
+        taskId,
+        taskTitle: def ? def.title : taskId,
+        rewardCents: def ? def.rewardCents : 0,
+        proofText: proof.proofText,
+        submittedAt: proof.submittedAt,
+      });
+    }
+  }
+  pendingTaskClaims.sort((a, b) => b.submittedAt - a.submittedAt);
+
   res.json({
     ok: true,
     stats: {
@@ -1045,6 +2438,7 @@ app.get('/api/admin/dashboard', async (req, res) => {
       totalTonWalletsConnectedCount,
     },
     snapshots: adminSnapshots,
+    pendingTaskClaims,
     botStatus: {
       configured: Boolean(BOT_TOKEN),
       webappUrl: PUBLIC_WEBAPP_URL,
@@ -1071,6 +2465,48 @@ app.get('/api/admin/dashboard', async (req, res) => {
         joinedAt: u.createdAt,
       })),
   });
+});
+
+app.post('/api/admin/tasks/:submissionId/approve', async (req, res) => {
+  if (!isAdminAuthorized(req)) return res.status(401).json({ error: 'Invalid Admin Secret Key.' });
+  const subId = req.params.submissionId;
+  for (const u of new Set(usersMap.values())) {
+    if (u.id === 'sandbox_guest') continue;
+    const proofs = u.pendingTaskProofs || {};
+    for (const [taskId, proof] of Object.entries(proofs)) {
+      if (proof.submissionId === subId) {
+        delete u.pendingTaskProofs[taskId];
+        delete u.rejectedTasks[taskId];
+        if (!u.verifiedExternalTasks.includes(taskId) && !u.completedTasks.includes(taskId)) {
+          u.verifiedExternalTasks.push(taskId);
+        }
+        await persistTaskClaimDb({ user: u, taskId, status: 'completed', rejectReason: null });
+        return res.json({ ok: true });
+      }
+    }
+  }
+  res.status(404).json({ error: 'Pending task submission not found.' });
+});
+
+app.post('/api/admin/tasks/:submissionId/reject', async (req, res) => {
+  if (!isAdminAuthorized(req)) return res.status(401).json({ error: 'Invalid Admin Secret Key.' });
+  const subId = req.params.submissionId;
+  const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+    ? req.body.reason.trim()
+    : 'Proof could not be verified.';
+  for (const u of new Set(usersMap.values())) {
+    if (u.id === 'sandbox_guest') continue;
+    const proofs = u.pendingTaskProofs || {};
+    for (const [taskId, proof] of Object.entries(proofs)) {
+      if (proof.submissionId === subId) {
+        delete u.pendingTaskProofs[taskId];
+        u.rejectedTasks[taskId] = reason;
+        await persistTaskClaimDb({ user: u, taskId, status: 'rejected', rejectReason: reason });
+        return res.json({ ok: true });
+      }
+    }
+  }
+  res.status(404).json({ error: 'Pending task submission not found.' });
 });
 
 app.post('/api/admin/sync-bot', async (req, res) => {
@@ -1265,37 +2701,39 @@ app.post('/api/telegram-webhook', async (req, res) => {
           passwordHash: null,
           referralCode: 'HERT-' + fromId.slice(-4),
           referredBy: null,
+          referralRewarded: false,
           pointsCents: WELCOME_BONUS_CENTS,
           completedCycles: 0,
           streakDay: 1,
           lastCheckIn: 0,
           lastSpinAt: 0,
           completedTasks: [],
-          initiatedTasks: {},
+          verifiedExternalTasks: [],
+          pendingTaskProofs: {},
+          rejectedTasks: {},
           friends: [],
           totalReferralPointsCents: 0,
           wallet: { connected: false, address: null, appName: null },
           miningSession: null,
+          goldRush: defaultGoldRushState(),
           createdAt: Date.now(),
         };
-        const inviter = await creditReferral(existing, startParam, false);
+        const inviter = await linkReferral(existing, startParam, false);
         indexUser(existing);
         await insertNewUserToDb(existing);
         if (inviter) {
-          refCreditedMsg = `Invite Bonus: +50.00 HERT credited!\n`;
+          refCreditedMsg = `Complete your 1st Check-In, Mining Cycle, or Gold Rush round to unlock +50.00 HERT!\n`;
           void tgBotApi('sendMessage', {
             chat_id: inviter.telegramId,
-            text: `🎉 New Referral Joined!\n\n${firstName} joined using your invite link.\n+50.00 HERT & +0.50 HERT/h boost added to your balance!`,
+            text: `🎉 New Referral Joined!\n\n${firstName} joined using your invite link.\n+50.00 HERT & +0.50 HERT/h boost will unlock once they complete their 1st Check-In, Mining Cycle, or Gold Rush round!`,
           });
         }
       } else if (startParam && existing && !existing.referredBy) {
-        const inviter = await creditReferral(existing, startParam, true);
+        const inviter = await linkReferral(existing, startParam, true);
         if (inviter) {
-          refCreditedMsg = `Invite Bonus: +50.00 HERT credited!\n`;
-          void tgBotApi('sendMessage', {
-            chat_id: inviter.telegramId,
-            text: `🎉 New Referral Joined!\n\n${firstName} joined using your invite link.\n+50.00 HERT & +0.50 HERT/h boost added to your balance!`,
-          });
+          refCreditedMsg = existing.referralRewarded
+            ? `Invite Bonus: +50.00 HERT credited!\n`
+            : `Complete your 1st Check-In, Mining Cycle, or Gold Rush round to unlock +50.00 HERT!\n`;
         }
       }
 
@@ -1604,20 +3042,17 @@ const APP_HTML = `<!doctype html>
     </div>
   </div>
 
-  <!-- Connect Wallet Fallback Modal -->
-  <div id="wallet-modal" class="modal-bg">
+  <!-- Task Proof Verification Modal -->
+  <div id="task-proof-modal" class="modal-bg">
     <div class="modal">
       <div class="row" style="margin-bottom:10px;">
-        <h3 class="font-display" style="margin:0;">Connect TON Wallet</h3>
-        <button class="btn-dark" style="padding:5px 10px;" onclick="closeModal('wallet-modal')">✕</button>
+        <h3 id="proof-modal-title" class="font-display" style="margin:0;font-size:16px;">Submit Task Proof</h3>
+        <button class="btn-dark" style="padding:5px 10px;" onclick="closeModal('task-proof-modal')">✕</button>
       </div>
-      <p class="muted" style="margin-bottom:12px;">Connect your non-custodial TON wallet via TON Connect 2.0 or paste your real TON address below:</p>
-      <button class="btn-ton btn-full" style="margin-bottom:10px;" onclick="openTonConnect()">Open TON Connect (Tonkeeper / TG @wallet)</button>
-      <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:6px;">
-        <span class="label" style="display:block;margin-bottom:6px;">Or Enter Your TON Address Manually</span>
-        <input id="wallet-addr-input" class="input font-mono" placeholder="UQ... or EQ... (48 characters)" />
-        <button class="btn-gold btn-full" onclick="connectManualWallet('wallet-addr-input')">Save TON Address</button>
-      </div>
+      <p id="proof-modal-desc" class="muted" style="margin-bottom:10px;font-size:11px;"></p>
+      <input id="proof-text-input" class="input" placeholder="Enter your @username, ID, or profile URL" />
+      <button class="btn-gold btn-full" onclick="submitTaskProof()">Submit for Verification Review</button>
+      <p class="muted" style="font-size:10px;margin-top:8px;">Submitting moves this mission to In Progress review. Rewards credit only after verification.</p>
     </div>
   </div>
 
@@ -1633,6 +3068,11 @@ const APP_HTML = `<!doctype html>
       </div>
       <div id="snap-modal-body"></div>
     </div>
+  </div>
+
+  <!-- TON USDT Bonus Payment Modal (Wallet address visible ONLY inside this open modal) -->
+  <div id="game-pay-modal" class="modal-bg">
+    <div id="game-pay-modal-body" class="modal" style="max-width:420px;max-height:88vh;overflow-y:auto;"></div>
   </div>
 
   <script>
@@ -1652,13 +3092,41 @@ const APP_HTML = `<!doctype html>
       taskFilter: 'all',
       authMode: 'login',
       airdropSub: 'eligibility',
-      showManualWallet: false,
+      gameSub: 'play',
+      gamePhase: 'TITLE',
+      leaderboardTab: 'weekly',
+      gameData: null,
+      gameError: null,
+      grCanvasError: null,
+      gameModalOrderId: null,
+      gameModalTierId: null,
+      gamePayBusy: false,
+      proofTaskId: null,
+      verifyingTaskId: null,
+      lastRunResult: null,
+      gameMuted: false,
+      gameMusic: true,
+      gameVib: true,
       adminKey: localStorage.getItem('hert_admin_key') || '',
       adminData: null,
       adminError: null,
       data: null,
       wheelDeg: 0
     };
+    var grDustInit = [];
+    for (var di = 0; di < 16; di++) {
+      grDustInit.push({ x: Math.random() * 360, y: Math.random() * 390, vy: 8 + Math.random() * 14, r: 1 + Math.random() * 1.4, a: 0.25 + Math.random() * 0.45 });
+    }
+    var grEng = {
+      raf: 0, running: false, paused: false, sessionId: null, startedAt: 0, lastT: 0,
+      px: 180, tx: 180, coins: 0, chests: 0, combo: 0, maxCombo: 0, score: 0, level: 1, lives: 3, dodged: 0,
+      spawnT: 0, invuln: 0, flash: 0, shake: 0, lanternT: 0, ents: [], parts: [], texts: [], dust: grDustInit
+    };
+    try {
+      state.gameMuted = localStorage.getItem('hert_game_muted') === '1';
+      state.gameMusic = localStorage.getItem('hert_game_music') !== '0';
+      state.gameVib = localStorage.getItem('hert_game_vib') !== '0';
+    } catch (e) {}
     var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
     if (tg) {
       try {
@@ -1762,6 +3230,10 @@ const APP_HTML = `<!doctype html>
       });
     }
 
+    function escHtml(s) {
+      return String(s || '').split('&').join('&amp;').split('<').join('&lt;').split('>').join('&gt;').split('"').join('&quot;');
+    }
+
     function loadDashboard() {
       api('/api/dashboard').then(function(d) {
         state.data = d;
@@ -1771,7 +3243,25 @@ const APP_HTML = `<!doctype html>
       });
     }
 
+    function loadGameData() {
+      state.gameError = null;
+      api('/api/game/state').then(function(gd) {
+        state.gameData = gd;
+        state.gameError = null;
+        if (state.gameModalOrderId) renderGamePayModal();
+        render();
+      }).catch(function(e) {
+        state.gameError = e.message || 'Could not load HERT Gold Rush Arena.';
+        showToast(state.gameError);
+        render();
+      });
+    }
+
     function switchTab(tab) {
+      if (state.tab === 'game' && tab !== 'game') {
+        abandonActiveGoldRushIfNeeded();
+        stopGoldRushLoop();
+      }
       state.tab = tab;
       document.body.classList.toggle('admin-only', tab === 'admin');
       document.querySelectorAll('.nav-btn').forEach(function(b) {
@@ -1785,6 +3275,7 @@ const APP_HTML = `<!doctype html>
           try { window.history.replaceState(null, '', '/'); } catch (e) {}
         }
         if (!state.data) loadDashboard();
+        if (tab === 'game') loadGameData();
       }
       render();
     }
@@ -1813,6 +3304,7 @@ const APP_HTML = `<!doctype html>
       authLbl.textContent = d.isGuest ? 'Web Login' : 'Coins Synced';
 
       if (state.tab === 'home') root.innerHTML = renderHome(d);
+      else if (state.tab === 'game') { root.innerHTML = renderGame(d); bindGoldRushCanvas(); }
       else if (state.tab === 'tasks') root.innerHTML = renderTasks(d);
       else if (state.tab === 'checkin') root.innerHTML = renderCheckIn(d);
       else if (state.tab === 'friends') root.innerHTML = renderFriends(d);
@@ -1831,7 +3323,7 @@ const APP_HTML = `<!doctype html>
           '<div class="row"><span class="muted" style="font-size:11px;">Ends in: ' + fmtTime(s.remainingMs) + '</span>' +
           (s.canClaim
             ? '<button style="background:none;border:none;color:#10B981;font-weight:700;font-size:12px;cursor:pointer;padding:0;" onclick="harvestMining()">Harvest Now</button>'
-            : '<span class="muted" style="font-size:11px;">Min. 1m (' + s.unlockRemainingSec + 's)</span>') +
+            : '<span class="muted" style="font-size:11px;">Full 4h cycle (' + Math.max(1, Math.ceil(s.remainingMs / 60000)) + 'm)</span>') +
           '</div></div>';
       } else {
         mineHtml = '<div class="mine-box"><div class="row">' +
@@ -1848,6 +3340,16 @@ const APP_HTML = `<!doctype html>
           '<div><span class="balance-val">' + fmt(d.user.pointsCents) + '</span><span class="balance-unit">HERT</span></div>' +
         '</div>' +
         mineHtml +
+      '</div>' +
+      '<div class="invite-banner" style="border-color:rgba(212,175,55,0.42);background:linear-gradient(90deg,#1C1607 0%,#0B0D0B 100%);">' +
+        '<div class="row">' +
+          '<div style="display:flex;align-items:center;gap:10px;min-width:0;">' +
+            '<div class="icon-box ib-gold">🎮</div>' +
+            '<div style="min-width:0;"><strong style="font-size:13px;color:#F5D471;">HERT Gold Rush &nbsp;<span style="font-size:10px;color:#34D399;">Play &amp; Earn</span></strong>' +
+            '<p class="muted" style="font-size:11px;">Catch coins, dodge mines &amp; earn daily rewards</p></div>' +
+          '</div>' +
+          '<button class="btn-gold" onclick="switchTab(&#39;game&#39;)">Play →</button>' +
+        '</div>' +
       '</div>' +
       '<div class="grid2">' +
         '<button class="tile-gold" onclick="openWheelModal()">' +
@@ -1870,6 +3372,10 @@ const APP_HTML = `<!doctype html>
         '</div>' +
       '</div>' +
       '<div class="nav-list-card">' +
+        '<button class="nav-list-item" onclick="switchTab(&#39;game&#39;)">' +
+          '<div style="display:flex;align-items:center;gap:10px;"><div class="icon-box ib-gold">🏆</div><div><strong style="font-size:12px;display:block;">HERT Gold Rush Arcade</strong><span class="muted" style="font-size:10px;">Daily quests, leaderboard &amp; TON bonus packs</span></div></div>' +
+          '<span class="muted">›</span>' +
+        '</button>' +
         '<button class="nav-list-item" onclick="switchTab(&#39;checkin&#39;)">' +
           '<div style="display:flex;align-items:center;gap:10px;"><div class="icon-box ib-green">📅</div><div><strong style="font-size:12px;display:block;">7-Day Streak Calendar</strong><span class="muted" style="font-size:10px;">Claim daily HERT rewards</span></div></div>' +
           '<span class="muted">›</span>' +
@@ -1885,17 +3391,232 @@ const APP_HTML = `<!doctype html>
       '</div>';
     }
 
+    function renderGame(d) {
+      var gd = state.gameData;
+      if (!gd && state.gameError) {
+        return '<div class="row" style="margin-bottom:12px;"><button class="btn-dark" onclick="switchTab(&#39;home&#39;)">← Mining</button></div>' +
+          '<div class="card hero" style="text-align:center;padding:28px 16px;border-color:rgba(239,68,68,0.4);">' +
+            '<div style="font-size:28px;margin-bottom:8px;">⚠️</div>' +
+            '<strong style="display:block;font-size:14px;color:#FCA5A5;margin-bottom:6px;">Unable to initialize HERT Gold Rush</strong>' +
+            '<p class="muted" style="margin-bottom:14px;">' + escHtml(state.gameError) + '</p>' +
+            '<button class="btn-gold" onclick="loadGameData()">Retry</button>' +
+          '</div>';
+      }
+      if (!gd) {
+        return '<div class="row" style="margin-bottom:12px;"><button class="btn-dark" onclick="switchTab(&#39;home&#39;)">← Mining</button></div>' +
+          '<div class="card hero" style="text-align:center;padding:34px 16px;">' +
+            '<div style="font-size:28px;margin-bottom:8px;">🪙</div>' +
+            '<strong style="display:block;font-size:14px;color:#F5D471;">Loading HERT Gold Rush...</strong>' +
+            '<p class="muted" style="margin-top:4px;">Preparing coins, basket &amp; arena</p>' +
+          '</div>';
+      }
+      var g = gd.game;
+      var html = '<div class="row" style="margin-bottom:12px;">' +
+        '<button class="btn-dark" onclick="switchTab(&#39;home&#39;)">← Mining</button>' +
+        '<div style="display:flex;align-items:center;gap:6px;">' +
+          (g.isPremium ? '<span class="badge">👑 VIP Pass</span>' : '') +
+          '<div style="background:#141108;border:1px solid rgba(212,175,55,0.35);border-radius:12px;padding:6px 10px;text-align:right;">' +
+            '<span class="muted" style="font-size:9px;display:block;">BALANCE</span>' +
+            '<strong class="font-mono" style="color:#F5D471;font-size:12px;">' + fmt(d.user.pointsCents) + ' HERT</strong>' +
+          '</div>' +
+          '<button class="btn-dark" style="padding:7px 9px;" title="Sound FX" onclick="toggleGameMute()">' + (state.gameMuted ? '🔇' : '🔊') + '</button>' +
+          '<button class="btn-dark" style="padding:7px 9px;color:' + (state.gameMusic ? '#E5C158' : '#8E9D96') + ';" title="Music" onclick="toggleGameMusic()">🎵</button>' +
+          '<button class="btn-dark" style="padding:7px 9px;color:' + (state.gameVib ? '#34D399' : '#8E9D96') + ';" title="Vibration" onclick="toggleGameVib()">📳</button>' +
+        '</div>' +
+      '</div>';
+
+      html += '<div class="seg-tabs" style="grid-template-columns:repeat(4,1fr);">' +
+        '<button class="seg-btn ' + (state.gameSub==='play'?'active':'') + '" onclick="state.gameSub=&#39;play&#39;;render()">Arcade</button>' +
+        '<button class="seg-btn ' + (state.gameSub==='challenges'?'active':'') + '" onclick="state.gameSub=&#39;challenges&#39;;render()">Missions</button>' +
+        '<button class="seg-btn ' + (state.gameSub==='leaderboard'?'active':'') + '" onclick="state.gameSub=&#39;leaderboard&#39;;render()">Ranks</button>' +
+        '<button class="seg-btn ' + (state.gameSub==='packs'?'active':'') + '" onclick="state.gameSub=&#39;packs&#39;;render()">TON Bonus</button>' +
+      '</div>';
+
+      if (!g.starterClaimed) {
+        html += '<div class="invite-banner" style="border-color:rgba(212,175,55,0.45);background:linear-gradient(90deg,#1D1708,#0C100C);">' +
+          '<div class="row">' +
+            '<div><strong style="font-size:12px;color:#F5D471;">🪙 First-Play Starter Bonus: +10.00 HERT</strong><p class="muted" style="font-size:11px;">Play a real run &amp; catch coins to unlock +10.00 HERT automatically.</p></div>' +
+            '<button class="btn-gold" onclick="if(state.gameSub!==&#39;play&#39;){state.gameSub=&#39;play&#39;;render();}else{startGoldRushRun();}">Play Now</button>' +
+          '</div>' +
+        '</div>';
+      }
+
+      if (state.gameSub === 'play') {
+        var resetMs = Math.max(0, (g.nextResetAtUtcMs || 0) - Date.now());
+        html += '<div class="grid2" style="grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px;">' +
+          '<div class="card" style="margin:0;padding:8px;border-radius:14px;"><span class="muted" style="font-size:9px;">Free Today</span><strong class="font-mono" style="display:block;font-size:13px;color:' + (g.freeRunsLeftToday > 0 ? '#34D399' : '#FCA5A5') + ';">' + g.freeRunsLeftToday + '/' + (g.freeRunsPerDay || 3) + '</strong></div>' +
+          '<div class="card" style="margin:0;padding:8px;border-radius:14px;"><span class="muted" style="font-size:9px;">Purchased</span><strong class="font-mono" style="display:block;font-size:13px;color:#F5D471;">+' + (g.bonusRunsRemaining || 0) + '</strong></div>' +
+          '<div class="card" style="margin:0;padding:8px;border-radius:14px;"><span class="muted" style="font-size:9px;">Daily Cap</span><strong class="font-mono" style="display:block;font-size:12px;color:#34D399;">' + fmt(g.dailyRemainingCents) + '</strong></div>' +
+          '<div class="card" style="margin:0;padding:8px;border-radius:14px;"><span class="muted" style="font-size:9px;">Weekly Best</span><strong class="font-mono" style="display:block;font-size:13px;color:#E5C158;">' + (g.weeklyBestScore || 0) + '</strong></div>' +
+        '</div>';
+
+        if (g.totalRunsAvailable <= 0) {
+          html += '<div class="invite-banner" style="border-color:rgba(248,113,113,0.45);background:linear-gradient(90deg,#1F0B0B,#0D0908);">' +
+            '<div class="row">' +
+              '<div><strong style="font-size:12px;color:#FCA5A5;">⏳ Daily Limit Reached</strong><p class="muted" style="font-size:11px;">All ' + (g.freeRunsPerDay || 3) + ' free plays used today (resets in ' + fmtTime(resetMs) + ' at 00:00 UTC). Purchased plays never expire.</p></div>' +
+              '<button class="btn-gold" onclick="state.gameSub=&#39;packs&#39;;render()">Get Plays</button>' +
+            '</div>' +
+          '</div>';
+        }
+
+        var isLivePlay = state.gamePhase === 'PLAYING' || state.gamePhase === 'PAUSED';
+        html += '<div style="position:relative;overflow:hidden;border-radius:22px;border:1px solid rgba(212,175,55,0.42);background:#050605;margin-bottom:14px;">' +
+          '<div class="row" style="padding:8px 10px;background:#0C0E0A;border-bottom:1px solid rgba(255,255,255,0.08);font-size:11px;">' +
+            '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
+              '<strong id="gr-hud-score" class="font-mono" style="color:#F5D471;">' + (grEng.score || 0) + ' pts</strong>' +
+              '<strong id="gr-hud-coins" class="font-mono" style="color:#E5C158;">🪙 ' + (grEng.coins || 0) + '</strong>' +
+              '<strong id="gr-hud-lvl" class="font-mono" style="color:#34D399;">Lv.' + (grEng.level || 1) + '/50</strong>' +
+              '<strong id="gr-hud-combo" class="font-mono" style="color:' + (grEng.combo >= 3 ? '#FDE047' : '#8E9D96') + ';">' + (grEng.combo >= 2 ? 'x' + Math.min(5, 1 + Math.floor(grEng.combo / 5)) + '🔥' : '') + '</strong>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:5px;">' +
+              '<strong id="gr-hud-lives" style="color:#F87171;">' + ('♥♥♥'.slice(0, Math.max(0, grEng.lives)) || '✕') + '</strong>' +
+              (isLivePlay
+                ? '<button class="btn-dark" style="padding:4px 8px;font-size:11px;" onclick="togglePauseGoldRush()">' + (state.gamePhase === 'PAUSED' ? '▶' : '⏸') + '</button>' +
+                  '<button class="btn-dark" style="padding:4px 8px;font-size:11px;" onclick="restartGoldRushRun()">↻</button>'
+                : '') +
+            '</div>' +
+          '</div>' +
+          '<div style="position:relative;width:100%;height:390px;user-select:none;touch-action:none;background:#050605;">' +
+            '<canvas id="gr-canvas" style="display:block;width:100%;height:100%;touch-action:none;"></canvas>';
+
+        if (state.grCanvasError) {
+          html += '<div id="gr-overlay" style="position:absolute;inset:0;background:rgba(5,6,5,0.92);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;">' +
+            '<div style="font-size:28px;margin-bottom:8px;">⚠️</div>' +
+            '<strong style="color:#FCA5A5;font-size:14px;">Arcade Renderer Error</strong>' +
+            '<p class="muted" style="margin:6px 0 14px;">' + escHtml(state.grCanvasError) + '</p>' +
+            '<button class="btn-gold" onclick="state.grCanvasError=null;render()">Reload Game Board</button>' +
+          '</div>';
+        } else if (state.gamePhase === 'TITLE') {
+          html += '<div id="gr-overlay" style="position:absolute;inset:0;background:rgba(6,5,4,0.74);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;">' +
+            '<span class="badge" style="margin-bottom:8px;">50 Levels • Treasure Chests • Combos</span>' +
+            '<h3 class="font-display" style="margin:0;font-size:24px;color:#F5D471;">HERT GOLD RUSH</h3>' +
+            '<p class="muted" style="margin:8px 0 12px;max-width:280px;">Swipe left &amp; right in the gold mine to catch coins, gems &amp; chests, build combo streaks, and dodge TNT bombs. Free plays: ' + g.freeRunsLeftToday + '/' + (g.freeRunsPerDay || 3) + ' • Purchased: +' + (g.bonusRunsRemaining || 0) + '.</p>' +
+            (g.totalRunsAvailable > 0
+              ? '<button class="btn-gold" style="padding:13px 28px;font-size:13px;" onclick="startGoldRushRun()">▶ Start Mining Run</button>'
+              : '<button class="btn-dark" style="color:#FCA5A5;border-color:rgba(248,113,113,0.4);" onclick="state.gameSub=&#39;packs&#39;;render()">Daily Limit Reached — Unlock Extra Plays</button>') +
+          '</div>';
+        } else if (state.gamePhase === 'PAUSED') {
+          html += '<div id="gr-overlay" style="position:absolute;inset:0;background:rgba(0,0,0,0.84);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;">' +
+            '<h3 class="font-display" style="margin:0 0 6px;font-size:22px;color:#F5D471;">Mine Paused</h3>' +
+            '<p class="muted" style="margin:0 0 12px;">Score: ' + grEng.score + ' • Coins: ' + grEng.coins + ' • Lv.' + grEng.level + '/50</p>' +
+            '<div style="display:flex;gap:6px;margin-bottom:14px;">' +
+              '<button class="btn-dark" onclick="toggleGameMute()">SFX: ' + (state.gameMuted ? 'OFF' : 'ON') + '</button>' +
+              '<button class="btn-dark" onclick="toggleGameMusic()">Music: ' + (state.gameMusic ? 'ON' : 'OFF') + '</button>' +
+              '<button class="btn-dark" onclick="toggleGameVib()">Vibe: ' + (state.gameVib ? 'ON' : 'OFF') + '</button>' +
+            '</div>' +
+            '<div style="display:flex;gap:8px;">' +
+              '<button class="btn-gold" onclick="togglePauseGoldRush()">▶ Resume</button>' +
+              '<button class="btn-dark" onclick="restartGoldRushRun()">↻ Restart (No Play Lost)</button>' +
+            '</div>' +
+          '</div>';
+        } else if (state.gamePhase === 'VICTORY' || state.gamePhase === 'GAME_OVER') {
+          var isVic = state.gamePhase === 'VICTORY';
+          var lr = state.lastRunResult || { coins: 0, chests: 0, maxCombo: 0, level: 1, score: grEng.score || 0, rewardCents: 0, starterBonusCents: 0, message: 'Settling reward...' };
+          html += '<div id="gr-overlay" style="position:absolute;inset:0;background:rgba(0,0,0,0.88);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;">' +
+            '<span class="label" style="color:' + (isVic ? '#34D399' : '#E5C158') + ';">' + (isVic ? '🏆 Mine Victory — All 50 Levels Cleared!' : '⛏️ Run Completed') + '</span>' +
+            '<h3 class="font-display" style="margin:4px 0 10px;font-size:24px;color:' + (isVic ? '#34D399' : '#F3F5F4') + ';">Score: ' + (lr.score || 0) + '</h3>' +
+            '<div style="background:#1A1508;border:1px solid rgba(212,175,55,0.4);border-radius:16px;padding:12px 18px;margin-bottom:12px;width:100%;max-width:265px;">' +
+              '<span class="muted" style="font-size:10px;">AUTO-CREDITED TO BALANCE</span>' +
+              '<div class="font-mono" style="font-size:20px;font-weight:800;color:#F5D471;">+' + fmt(lr.rewardCents) + ' HERT</div>' +
+              '<p class="muted" style="font-size:11px;margin-top:4px;">' + lr.coins + ' coins • Lv.' + lr.level + '/50 • ' + (lr.chests || 0) + ' chests • ' + (lr.maxCombo || 0) + 'x combo</p>' +
+              (lr.starterBonusCents > 0 ? '<p style="color:#34D399;font-size:10px;font-weight:700;margin:4px 0 0;">Includes +10.00 HERT Starter Bonus!</p>' : '') +
+            '</div>' +
+            '<div style="display:flex;gap:8px;">' +
+              (g.totalRunsAvailable > 0
+                ? '<button class="btn-gold" onclick="startGoldRushRun()">↻ Play Again (' + g.totalRunsAvailable + ' left)</button>'
+                : '<button class="btn-gold" onclick="state.gameSub=&#39;packs&#39;;render()">Daily Limit Reached — Get Plays</button>') +
+              '<button class="btn-dark" onclick="state.gameSub=&#39;leaderboard&#39;;render()">Ranks</button>' +
+            '</div>' +
+          '</div>';
+        }
+        html += '</div></div>';
+      } else if (state.gameSub === 'challenges') {
+        html += '<div class="card hero" style="border-color:rgba(16,185,129,0.35);">' +
+          '<div class="row">' +
+            '<div><strong style="color:#34D399;font-size:13px;">🔥 Daily Play Bonus (+2.00 HERT)</strong><p class="muted" style="font-size:11px;margin-top:3px;">Auto-credited after your first real Gold Rush run each UTC day.</p></div>' +
+            (g.dailyBonusClaimedToday
+              ? '<span class="badge badge-green">✓ Auto-Credited</span>'
+              : '<button class="btn-green" onclick="state.gameSub=&#39;play&#39;;render()">Play to Unlock</button>') +
+          '</div>' +
+        '</div>';
+        html += '<div class="card"><strong style="font-size:13px;display:block;margin-bottom:6px;">Daily Gold Mine Missions</strong>' +
+          '<p class="muted" style="font-size:11px;margin-bottom:10px;">All mission rewards settle automatically when you finish a game run.</p>';
+        gd.challenges.forEach(function(ch) {
+          var badge = ch.claimed
+            ? '<span class="badge badge-green">✓ Auto-Credited</span>'
+            : ch.completed
+              ? '<span class="badge" style="color:#F5D471;">✓ Ready (Finish Run)</span>'
+              : '<button class="btn-dark" onclick="state.gameSub=&#39;play&#39;;render()">Play</button>';
+          html += '<div class="mine-box" style="margin-bottom:8px;"><div class="row"><div><strong style="font-size:12px;">' + escHtml(ch.title) + '</strong><p class="muted" style="font-size:11px;">' + escHtml(ch.description) + ' (' + ch.progress + '/' + ch.target + ')</p></div><div style="text-align:right;"><div class="font-mono" style="font-size:11px;color:#E5C158;font-weight:700;margin-bottom:4px;">+' + fmt(ch.rewardCents) + '</div>' + badge + '</div></div></div>';
+        });
+        html += '</div>';
+      } else if (state.gameSub === 'leaderboard') {
+        var lbList = state.leaderboardTab === 'weekly' ? (gd.leaderboard || []) : (gd.allTimeLeaderboard || gd.leaderboard || []);
+        html += '<div class="card">' +
+          '<div class="row" style="margin-bottom:10px;">' +
+            '<div><strong style="font-size:14px;">🏆 ' + (state.leaderboardTab === 'weekly' ? 'Weekly Leaderboard' : 'All-Time Hall of Fame') + '</strong>' +
+            '<span class="muted" style="font-size:10px;display:block;">' + (state.leaderboardTab === 'weekly' ? 'UTC Week ' + escHtml(gd.weeklyKey || '') : 'Highest Scores Ever') + '</span></div>' +
+            '<div style="display:flex;gap:4px;">' +
+              '<button class="pill ' + (state.leaderboardTab==='weekly'?'active':'') + '" style="padding:4px 9px;font-size:11px;" onclick="state.leaderboardTab=&#39;weekly&#39;;render()">Weekly</button>' +
+              '<button class="pill ' + (state.leaderboardTab==='alltime'?'active':'') + '" style="padding:4px 9px;font-size:11px;" onclick="state.leaderboardTab=&#39;alltime&#39;;render()">All-Time</button>' +
+            '</div>' +
+          '</div>';
+        if (!lbList || lbList.length === 0) {
+          html += '<p class="muted" style="text-align:center;padding:16px 0;">No runs recorded yet. Play to claim Rank #1!</p>';
+        } else {
+          lbList.forEach(function(e) {
+            html += '<div class="check-row"><span><strong class="font-mono" style="color:#E5C158;">#' + e.rank + '</strong> &nbsp;' + escHtml(e.firstName) + (e.isPremium ? ' 👑' : '') + '</span><strong class="font-mono" style="color:#F5D471;">' + e.bestScore + ' pts</strong></div>';
+          });
+        }
+        html += '</div>';
+      } else if (state.gameSub === 'packs') {
+        html += '<div class="card hero" style="border-color:rgba(212,175,55,0.4);">' +
+          '<div class="row"><strong style="color:#F5D471;font-size:13px;">🛡️ Optional TON Bonus Packs</strong><span style="color:#34D399;font-size:10px;font-weight:700;">USDT • TON ONLY</span></div>' +
+          '<p class="muted" style="margin:8px 0 0;">Payments are 100% optional. Free players always keep daily plays &amp; rewards. Select any pack below to open the secure TON payment window.</p>' +
+        '</div>';
+
+        html += '<div class="grid2">';
+        gd.paymentTiers.forEach(function(t) {
+          html += '<div class="card" style="margin:0;padding:12px;border-radius:18px;display:flex;flex-direction:column;justify-content:space-between;">' +
+            '<div><strong class="font-mono" style="font-size:16px;color:#F5D471;">' + t.priceUsdDisplay + '</strong>' +
+            '<div style="font-size:12px;font-weight:700;margin-top:3px;">' + escHtml(t.name) + '</div>' +
+            '<p class="muted" style="font-size:10px;margin-top:4px;">' + escHtml(t.description) + '</p></div>' +
+            '<button class="btn-gold btn-full" style="margin-top:10px;" onclick="openTierPayModal(&#39;' + t.id + '&#39;)">Select ' + t.priceUsdDisplay + '</button>' +
+          '</div>';
+        });
+        html += '</div>';
+
+        html += '<div class="card" style="margin-top:14px;"><strong style="font-size:13px;display:block;margin-bottom:8px;">Payment &amp; Reward History</strong>';
+        if (gd.payments && gd.payments.length > 0) {
+          gd.payments.slice(0, 6).forEach(function(p) {
+            var stLbl = payStatusLabel(p.status);
+            html += '<div class="check-row" style="cursor:pointer;" onclick="openGamePayModal(&#39;' + p.id + '&#39;)"><span><strong class="font-mono">' + (Number(p.expectedNanoUsdt)/1000000).toFixed(2) + ' USDT</strong> <span class="muted">• ' + escHtml(p.paymentMemo) + '</span></span><span class="badge ' + (p.status==='confirmed'?'badge-green':'') + '">' + stLbl + ' ›</span></div>';
+          });
+        }
+        if (!gd.rewardHistory || gd.rewardHistory.length === 0) {
+          html += '<p class="muted" style="font-size:11px;">No Gold Rush reward transactions yet.</p>';
+        } else {
+          gd.rewardHistory.slice(0, 8).forEach(function(r) {
+            html += '<div class="check-row"><span style="font-size:11px;">' + escHtml(r.title) + '</span><strong class="font-mono" style="color:#34D399;">+' + fmt(r.amountCents) + ' HERT</strong></div>';
+          });
+        }
+        html += '</div>';
+      }
+
+      return html;
+    }
+
     function renderTasks(d) {
       var list = d.tasks.filter(function(t) {
         if (state.taskFilter === 'social') return t.category === 'social' || t.category === 'milestone';
         if (state.taskFilter === 'partner') return t.category === 'partner';
         return true;
       });
-      var doneCount = d.tasks.filter(function(t) { return t.status === 'claimed'; }).length;
+      var doneCount = d.tasks.filter(function(t) { return t.status === 'rewarded'; }).length;
 
       var html = '<div style="margin-bottom:12px;">' +
         '<h2 class="font-display" style="margin:0 0 4px;font-size:20px;">Earn HERT Rewards</h2>' +
-        '<p class="muted">Complete verified community missions (' + doneCount + '/' + d.tasks.length + ' completed)</p>' +
+        '<p class="muted">Strict backend verification (' + doneCount + '/' + d.tasks.length + ' rewarded)</p>' +
       '</div>' +
       '<div class="pills">' +
         '<button class="pill ' + (state.taskFilter==='all'?'active':'') + '" onclick="state.taskFilter=&#39;all&#39;;render()">All (' + d.tasks.length + ')</button>' +
@@ -1904,23 +3625,52 @@ const APP_HTML = `<!doctype html>
       '</div>';
 
       list.forEach(function(t) {
-        var btn = '';
-        if (t.status === 'claimed') {
-          btn = '<span class="badge badge-green">✓ Claimed</span>';
-        } else if (t.status === 'ready_to_claim') {
-          btn = '<button class="btn-green" onclick="claimTask(&#39;' + t.id + '&#39;)">Claim +' + fmt(t.rewardCents) + '</button>';
-        } else if (t.status === 'verifying') {
-          btn = '<button class="btn-dark" onclick="loadDashboard()">Verify (' + t.waitSec + 's)</button>';
+        var stBadge = '<span class="badge" style="font-size:9px;padding:2px 7px;">Locked</span>';
+        if (t.status === 'rewarded') stBadge = '<span class="badge badge-green" style="font-size:9px;padding:2px 7px;">✓ Rewarded</span>';
+        else if (t.status === 'completed') stBadge = '<span class="badge badge-green" style="font-size:9px;padding:2px 7px;">✓ Verified</span>';
+        else if (t.status === 'in_progress') stBadge = '<span class="badge" style="font-size:9px;padding:2px 7px;color:#F5D471;">⏳ In Progress</span>';
+
+        var actionsHtml = '';
+        if (t.status === 'rewarded') {
+          actionsHtml = '<span class="badge badge-green">✓ Rewarded</span>';
+        } else if (t.status === 'completed') {
+          actionsHtml = '<button class="btn-green" onclick="claimTask(&#39;' + t.id + '&#39;)">Claim +' + fmt(t.rewardCents) + '</button>';
+        } else if (t.status === 'in_progress') {
+          actionsHtml = '<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">' +
+            '<span class="badge" style="color:#F5D471;">Reviewing</span>' +
+            (t.verificationMode === 'telegram_membership'
+              ? '<button class="btn-dark" style="padding:5px 9px;font-size:11px;" onclick="verifyTask(&#39;' + t.id + '&#39;)">Check Bot</button>'
+              : '') +
+          '</div>';
+        } else if (t.verificationMode === 'auto_milestone') {
+          actionsHtml = '<div style="display:flex;gap:5px;">' +
+            (t.targetTab ? '<button class="btn-dark" style="padding:7px 10px;" onclick="switchTab(&#39;' + t.targetTab + '&#39;)">Go</button>' : '') +
+            '<button class="btn-gold" style="padding:7px 10px;" onclick="verifyTask(&#39;' + t.id + '&#39;)">Verify</button>' +
+          '</div>';
+        } else if (t.verificationMode === 'telegram_membership') {
+          actionsHtml = '<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">' +
+            '<div style="display:flex;gap:5px;">' +
+              (t.actionUrl ? '<button class="btn-dark" style="padding:6px 9px;font-size:11px;" onclick="openTaskUrl(&#39;' + escHtml(t.actionUrl) + '&#39;)">Join</button>' : '') +
+              '<button class="btn-gold" style="padding:6px 10px;font-size:11px;" onclick="verifyTask(&#39;' + t.id + '&#39;)">' + (state.verifyingTaskId === t.id ? '...' : 'Verify') + '</button>' +
+            '</div>' +
+            '<button style="background:none;border:none;color:#8E9D96;font-size:10px;cursor:pointer;padding:0;text-decoration:underline;" onclick="openProofModal(&#39;' + t.id + '&#39;)">Submit Proof</button>' +
+          '</div>';
         } else {
-          btn = '<button class="btn-gold" onclick="startTask(&#39;' + t.id + '&#39;)">' + (t.actionLabel || 'Start') + '</button>';
+          actionsHtml = '<div style="display:flex;gap:5px;">' +
+            (t.actionUrl ? '<button class="btn-dark" style="padding:7px 10px;" onclick="openTaskUrl(&#39;' + escHtml(t.actionUrl) + '&#39;)">Open</button>' : '') +
+            '<button class="btn-gold" style="padding:7px 10px;" onclick="openProofModal(&#39;' + t.id + '&#39;)">Submit Proof</button>' +
+          '</div>';
         }
+
         html += '<div class="task-card">' +
           '<div style="flex:1;min-width:0;">' +
-            '<strong style="font-size:13px;display:block;color:#F3F5F4;">' + t.title + '</strong>' +
-            '<p class="muted" style="font-size:11px;margin:3px 0;">' + t.description + '</p>' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px;"><strong style="font-size:13px;color:#F3F5F4;">' + escHtml(t.title) + '</strong>' + stBadge + '</div>' +
+            '<p class="muted" style="font-size:11px;margin:2px 0;">' + escHtml(t.description) + '</p>' +
+            (t.proofSubmitted ? '<p style="color:#F5D471;font-size:10px;margin:2px 0;">Submitted: ' + escHtml(t.proofSubmitted) + '</p>' : '') +
+            (t.rejectReason ? '<p style="color:#FCA5A5;font-size:10px;margin:2px 0;">Rejected: ' + escHtml(t.rejectReason) + '</p>' : '') +
             '<span class="font-mono" style="font-size:11px;font-weight:700;color:#E5C158;">+' + fmt(t.rewardCents) + ' HERT</span>' +
           '</div>' +
-          '<div>' + btn + '</div>' +
+          '<div>' + actionsHtml + '</div>' +
         '</div>';
       });
       return html;
@@ -1952,30 +3702,33 @@ const APP_HTML = `<!doctype html>
       var r = d.referrals;
       var friendsHtml = '';
       if (!r.friends || r.friends.length === 0) {
-        friendsHtml = '<p class="muted">No friends joined yet. Share your invite link to earn +50.00 HERT per referral!</p>';
+        friendsHtml = '<p class="muted">No friends joined yet. Each friend unlocks +50.00 HERT once they complete their 1st Check-In, Mining Cycle, or Gold Rush round.</p>';
       } else {
         r.friends.forEach(function(f) {
-          friendsHtml += '<div class="check-row"><span><strong>' + (f.firstName || 'Miner') + '</strong>' +
-            (f.username ? ' <span class="muted">@' + f.username + '</span>' : '') +
-            '</span><span style="color:var(--green2);font-weight:700;">+50.00 HERT</span></div>';
+          var badge = f.qualified
+            ? '<span class="badge badge-green">✓ Qualified (+50.00)</span>'
+            : '<span class="badge" style="color:#F5D471;">⏳ Pending Activity</span>';
+          friendsHtml += '<div class="check-row"><span><strong>' + escHtml(f.firstName || 'Miner') + '</strong>' +
+            (f.username ? ' <span class="muted">@' + escHtml(f.username) + '</span>' : '') +
+            '</span>' + badge + '</div>';
         });
       }
       return '<div class="card hero" style="text-align:center;">' +
         '<div style="font-size:28px;">👥</div>' +
         '<h2 class="font-display" style="margin:6px 0;">Invite Friends &amp; Earn</h2>' +
-        '<p class="muted" style="margin-bottom:14px;">Get <strong style="color:#E5C158;">+50.00 HERT</strong> for every friend invited + +0.50 HERT/hr mining boost!</p>' +
-        '<button class="btn-gold btn-full" onclick="shareTg()">🚀 Share on Telegram (+50.00 HERT)</button>' +
-        '<button class="btn-dark btn-full" style="margin-top:8px;" onclick="copyText(&#39;' + r.telegramDeepLink + '&#39;, &#39;Invite link copied!&#39;)">Copy Invite Link</button>' +
+        '<p class="muted" style="margin-bottom:14px;">Earn <strong style="color:#E5C158;">+50.00 HERT</strong> &amp; +0.50 HERT/hr boost once each invited friend completes 1st Check-In, Mining Cycle, or Gold Rush round.</p>' +
+        '<button class="btn-gold btn-full" onclick="shareTg()">🚀 Share on Telegram</button>' +
+        '<button class="btn-dark btn-full" style="margin-top:8px;" onclick="copyText(&#39;' + escHtml(r.telegramDeepLink) + '&#39;, &#39;Invite link copied!&#39;)">Copy Invite Link</button>' +
       '</div>' +
       '<div class="card">' +
         '<span class="label">Your Referral Code</span>' +
-        '<div class="row" style="margin-top:6px;"><strong class="font-mono" style="font-size:18px;">' + r.referralCode + '</strong>' +
-        '<button class="btn-dark" onclick="copyText(&#39;' + r.referralCode + '&#39;, &#39;Referral code copied!&#39;)">Copy Code</button></div>' +
+        '<div class="row" style="margin-top:6px;"><strong class="font-mono" style="font-size:18px;">' + escHtml(r.referralCode) + '</strong>' +
+        '<button class="btn-dark" onclick="copyText(&#39;' + escHtml(r.referralCode) + '&#39;, &#39;Referral code copied!&#39;)">Copy Code</button></div>' +
       '</div>' +
-      (!d.user.referredBy ? '<div class="card"><span class="label">Have an Invite Code? (+50.00 HERT)</span><div class="row" style="margin-top:8px;">' +
+      (!d.user.referredBy ? '<div class="card"><span class="label">Have an Invite Code?</span><div class="row" style="margin-top:8px;">' +
         '<input id="apply-ref-input" class="input" style="margin:0;" placeholder="Enter code e.g. HERT-1234" />' +
         '<button class="btn-green" onclick="applyRef()">Apply</button></div></div>' : '') +
-      '<div class="card"><strong style="font-size:14px;display:block;margin-bottom:8px;">Invited Friends (' + r.invitedCount + ')</strong>' + friendsHtml + '</div>';
+      '<div class="card"><strong style="font-size:14px;display:block;margin-bottom:8px;">Invited Friends (' + (r.qualifiedCount || 0) + ' Qualified / ' + r.invitedCount + ' Invited)</strong>' + friendsHtml + '</div>';
     }
 
     function renderAirdrop(d) {
@@ -1994,10 +3747,10 @@ const APP_HTML = `<!doctype html>
         '</div>' +
         (w.connected
           ? '<div class="mine-box" style="margin-top:14px;">' +
-              '<div class="row"><span class="muted">Connected App:</span><strong style="color:#34D399;font-size:12px;">' + (w.appName || 'TON Wallet') + '</strong></div>' +
+              '<div class="row"><span class="muted">Connected App:</span><strong style="color:#34D399;font-size:12px;">' + escHtml(w.appName || 'TON Wallet') + '</strong></div>' +
               '<div class="row" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.06);">' +
                 '<div><span class="muted" style="font-size:10px;">Address:</span><p class="font-mono" style="margin:2px 0 0;font-size:12px;font-weight:700;">' + shortAddr(w.address) + '</p></div>' +
-                '<button class="btn-dark" style="color:#D4AF37;padding:6px 10px;" onclick="copyText(&#39;' + w.address + '&#39;, &#39;Address copied!&#39;)">Copy</button>' +
+                '<button class="btn-dark" style="color:#D4AF37;padding:6px 10px;" onclick="copyText(&#39;' + escHtml(w.address) + '&#39;, &#39;Address copied!&#39;)">Copy</button>' +
               '</div>' +
             '</div>' +
             '<button class="btn-danger" style="margin-top:12px;" onclick="disconnectWallet()">Disconnect Wallet</button>'
@@ -2007,15 +3760,6 @@ const APP_HTML = `<!doctype html>
               '<button class="wallet-tile" onclick="openTonConnect(&#39;tonkeeper&#39;)"><strong style="font-size:11px;">Tonkeeper</strong><span style="font-size:9px;color:#34D399;">TON Connect</span></button>' +
               '<button class="wallet-tile" onclick="openTonConnect(&#39;telegram-wallet&#39;)"><strong style="font-size:11px;">TG @wallet</strong><span style="font-size:9px;color:#34D399;">TON Connect</span></button>' +
               '<button class="wallet-tile" onclick="openTonConnect(&#39;mytonwallet&#39;)"><strong style="font-size:11px;">MyTonWallet</strong><span style="font-size:9px;color:#34D399;">TON Connect</span></button>' +
-            '</div>' +
-            '<div style="margin-top:10px;">' +
-              '<button style="background:none;border:none;color:#8E9D96;font-size:11px;font-weight:600;cursor:pointer;padding:2px 0;" onclick="state.showManualWallet=!state.showManualWallet;render()">' +
-                (state.showManualWallet ? 'Hide manual address input' : 'Or enter your TON address manually') +
-              '</button>' +
-              (state.showManualWallet
-                ? '<div style="margin-top:8px;"><input id="inline-wallet-input" class="input font-mono" placeholder="Paste UQ... or EQ... TON wallet address" />' +
-                  '<button class="btn-gold btn-full" onclick="connectManualWallet(&#39;inline-wallet-input&#39;)">Save TON Address</button></div>'
-                : '') +
             '</div>') +
       '</div>';
 
@@ -2137,6 +3881,21 @@ const APP_HTML = `<!doctype html>
       }
       html += '</div></div>';
 
+      var pendingList = ad.pendingTaskClaims || [];
+      html += '<div class="card">' +
+        '<div class="row" style="margin-bottom:10px;"><strong style="font-size:13px;">🛡️ Task Proof Review Queue (' + pendingList.length + ')</strong><span class="muted" style="font-size:11px;">Manual verification</span></div>';
+      if (pendingList.length === 0) {
+        html += '<p class="muted">No pending task proof submissions.</p>';
+      } else {
+        pendingList.forEach(function(pt) {
+          html += '<div class="mine-box" style="margin-bottom:8px;">' +
+            '<div class="row"><div><strong style="font-size:12px;">' + escHtml(pt.taskTitle) + '</strong><p class="muted" style="font-size:10px;">' + escHtml(pt.firstName) + ' (' + escHtml(pt.telegramId) + ') • +' + fmt(pt.rewardCents) + ' HERT</p><p class="font-mono" style="font-size:11px;color:#F5D471;margin:4px 0 0;">Proof: ' + escHtml(pt.proofText) + '</p></div>' +
+            '<div style="display:flex;gap:5px;"><button class="btn-green" style="padding:6px 10px;" onclick="approveTaskClaim(&#39;' + escHtml(pt.submissionId) + '&#39;)">Approve</button><button class="btn-danger" style="width:auto;min-height:auto;padding:6px 10px;" onclick="rejectTaskClaim(&#39;' + escHtml(pt.submissionId) + '&#39;)">Reject</button></div></div>' +
+          '</div>';
+        });
+      }
+      html += '</div>';
+
       html += '<div class="card">' +
         '<div class="row" style="margin-bottom:10px;"><strong style="font-size:13px;">Registered Miners (' + ad.recentUsers.length + ')</strong><span class="muted" style="font-size:11px;">Sorted by balance</span></div>';
       if (!ad.recentUsers || ad.recentUsers.length === 0) {
@@ -2169,21 +3928,64 @@ const APP_HTML = `<!doctype html>
     function claimCheckIn() {
       api('/api/checkin/claim', 'POST').then(function(d) { state.data = d; showToast('Daily Check-In +' + fmt(d.rewardCents) + ' HERT!'); render(); }).catch(function(e){ showToast(e.message); });
     }
-    function startTask(id) {
-      var task = state.data.tasks.find(function(x){ return x.id === id; });
-      if (task && task.mode === 'milestone' && task.targetTab) { switchTab(task.targetTab); return; }
-      if (task && task.actionUrl) {
-        if (tg && tg.openLink && task.actionUrl.indexOf('t.me') === -1) tg.openLink(task.actionUrl);
-        else if (tg && tg.openTelegramLink && task.actionUrl.indexOf('t.me') !== -1) tg.openTelegramLink(task.actionUrl);
-        else window.open(task.actionUrl, '_blank');
-      }
-      api('/api/tasks/' + id + '/start', 'POST').then(function(d) {
-        state.data = d; render();
-        setTimeout(loadDashboard, 8500);
-      }).catch(function(e){ showToast(e.message); });
+    function openTaskUrl(url) {
+      if (!url) return;
+      if (tg && tg.openLink && url.indexOf('t.me') === -1) tg.openLink(url);
+      else if (tg && tg.openTelegramLink && url.indexOf('t.me') !== -1) tg.openTelegramLink(url);
+      else window.open(url, '_blank');
+    }
+    function verifyTask(id) {
+      state.verifyingTaskId = id;
+      render();
+      api('/api/tasks/' + id + '/verify', 'POST').then(function(res) {
+        state.verifyingTaskId = null;
+        if (res.payload) state.data = res.payload;
+        showToast(res.message || 'Verified! Click Claim to collect your reward.');
+        render();
+      }).catch(function(e) {
+        state.verifyingTaskId = null;
+        showToast(e.message);
+        render();
+      });
+    }
+    function openProofModal(id) {
+      var task = state.data && state.data.tasks ? state.data.tasks.find(function(x) { return x.id === id; }) : null;
+      state.proofTaskId = id;
+      document.getElementById('proof-modal-title').textContent = task ? task.title : 'Submit Task Proof';
+      document.getElementById('proof-modal-desc').textContent = task && task.requirementText ? task.requirementText : 'Enter your handle, ID, or profile URL.';
+      document.getElementById('proof-text-input').value = '';
+      openModal('task-proof-modal');
+    }
+    function submitTaskProof() {
+      var id = state.proofTaskId;
+      if (!id) return;
+      var val = document.getElementById('proof-text-input').value.trim();
+      api('/api/tasks/' + id + '/submit-proof', 'POST', { proof: val }).then(function(res) {
+        if (res.payload) state.data = res.payload;
+        closeModal('task-proof-modal');
+        showToast(res.message || 'Submitted for verification review.');
+        render();
+      }).catch(function(e) { showToast(e.message); });
     }
     function claimTask(id) {
       api('/api/tasks/' + id + '/claim', 'POST').then(function(d) { state.data = d; showToast('Task reward claimed!'); render(); }).catch(function(e){ showToast(e.message); });
+    }
+    function approveTaskClaim(subId) {
+      fetch('/api/admin/tasks/' + encodeURIComponent(subId) + '/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-admin-key': state.adminKey || '' }
+      }).then(function(r) { return r.json().then(function(j) { if (!r.ok) throw new Error(j.error || 'Failed'); return j; }); })
+        .then(function() { showToast('Task submission approved!'); loadAdminDashboard(); })
+        .catch(function(e) { showToast(e.message); });
+    }
+    function rejectTaskClaim(subId) {
+      fetch('/api/admin/tasks/' + encodeURIComponent(subId) + '/reject', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-admin-key': state.adminKey || '' },
+        body: JSON.stringify({ reason: 'Proof could not be verified. Please retry.' })
+      }).then(function(r) { return r.json().then(function(j) { if (!r.ok) throw new Error(j.error || 'Failed'); return j; }); })
+        .then(function() { showToast('Submission rejected.'); loadAdminDashboard(); })
+        .catch(function(e) { showToast(e.message); });
     }
     function applyRef() {
       var code = document.getElementById('apply-ref-input').value.trim();
@@ -2246,39 +4048,40 @@ const APP_HTML = `<!doctype html>
           if (w && w.account && w.account.address) {
             var appName = (w.device && w.device.appName) ? w.device.appName : 'TON Wallet';
             api('/api/wallet/connect', 'POST', { address: w.account.address, walletAppName: appName }).then(function(d) {
-              state.data = d; closeModal('wallet-modal'); showToast(appName + ' connected!'); render();
+              state.data = d;
+              showToast(appName + ' connected!');
+              if (state.gameModalTierId || state.gameModalOrderId) renderGamePayModal();
+              render();
             }).catch(function(e){ showToast(e.message); });
+          } else if (state.gameModalTierId || state.gameModalOrderId) {
+            renderGamePayModal();
           }
         });
       }
     } catch (e) {}
 
     function openTonConnect(preferredWallet) {
-      if (tonConnectUI) {
-        if (preferredWallet && typeof tonConnectUI.openSingleWalletModal === 'function') {
-          tonConnectUI.openSingleWalletModal(preferredWallet).catch(function() {
-            tonConnectUI.openModal().catch(function() { openModal('wallet-modal'); });
-          });
-        } else {
-          tonConnectUI.openModal().catch(function() { openModal('wallet-modal'); });
-        }
-      } else {
-        openModal('wallet-modal');
+      if (!tonConnectUI) {
+        showToast('TON Connect is loading. Please try again in a moment.');
+        return;
       }
-    }
-    function connectManualWallet(inputId) {
-      var el = document.getElementById(inputId || 'wallet-addr-input');
-      var addr = el ? el.value.trim() : '';
-      api('/api/wallet/connect', 'POST', { address: addr, walletAppName: 'TON Wallet' }).then(function(d) {
-        state.data = d; state.showManualWallet = false; closeModal('wallet-modal'); showToast('TON Wallet connected successfully!'); render();
-      }).catch(function(e){ showToast(e.message); });
+      if (preferredWallet && typeof tonConnectUI.openSingleWalletModal === 'function') {
+        tonConnectUI.openSingleWalletModal(preferredWallet).catch(function() {
+          tonConnectUI.openModal().catch(function() {});
+        });
+      } else {
+        tonConnectUI.openModal().catch(function() {});
+      }
     }
     function disconnectWallet() {
       if (tonConnectUI && tonConnectUI.connected) {
         try { tonConnectUI.disconnect(); } catch (e) {}
       }
       api('/api/wallet/disconnect', 'POST').then(function(d) {
-        state.data = d; showToast('TON Wallet disconnected.'); render();
+        state.data = d;
+        if (state.gameModalTierId || state.gameModalOrderId) renderGamePayModal();
+        showToast('TON Wallet disconnected.');
+        render();
       }).catch(function(e){ showToast(e.message); });
     }
 
@@ -2367,8 +4170,646 @@ const APP_HTML = `<!doctype html>
       a.remove();
     }
 
+    // --- Gold Rush Arcade Engine & Actions ---
+    var grAudioCtx = null;
+    var grMusicTimer = 0;
+    var grMusicStep = 0;
+    var grMusicNotes = [261.63, 293.66, 329.63, 392.0, 440.0, 392.0, 329.63, 293.66];
+    function sfx(freq, dur, type, endFreq, vol) {
+      if (state.gameMuted) return;
+      try {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        if (!grAudioCtx) grAudioCtx = new AC();
+        if (grAudioCtx.state === 'suspended') grAudioCtx.resume();
+        var osc = grAudioCtx.createOscillator();
+        var g = grAudioCtx.createGain();
+        osc.type = type || 'triangle';
+        osc.frequency.setValueAtTime(freq, grAudioCtx.currentTime);
+        if (endFreq) osc.frequency.exponentialRampToValueAtTime(endFreq, grAudioCtx.currentTime + dur);
+        g.gain.setValueAtTime(0.001, grAudioCtx.currentTime);
+        g.gain.linearRampToValueAtTime(vol || 0.14, grAudioCtx.currentTime + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.001, grAudioCtx.currentTime + dur);
+        osc.connect(g); g.connect(grAudioCtx.destination);
+        osc.start(); osc.stop(grAudioCtx.currentTime + dur + 0.02);
+      } catch (e) {}
+    }
+
+    function stopGrMusic() {
+      if (grMusicTimer) { clearInterval(grMusicTimer); grMusicTimer = 0; }
+    }
+
+    function startGrMusic() {
+      stopGrMusic();
+      if (state.gameMuted || !state.gameMusic) return;
+      grMusicStep = 0;
+      grMusicTimer = setInterval(function() {
+        if (state.gameMuted || !state.gameMusic || !grEng.running || grEng.paused || state.tab !== 'game') return;
+        var note = grMusicNotes[grMusicStep % grMusicNotes.length];
+        grMusicStep++;
+        sfx(note, 0.22, 'sine', note * 1.01, 0.035);
+      }, 360);
+    }
+
+    function vibeMs(ms) {
+      if (!state.gameVib) return;
+      try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) {}
+    }
+
+    function drawGrRoundedRect(ctx, x, y, w, h, r) {
+      var rad = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + rad, y);
+      ctx.lineTo(x + w - rad, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+      ctx.lineTo(x + w, y + h - rad);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+      ctx.lineTo(x + rad, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+      ctx.lineTo(x, y + rad);
+      ctx.quadraticCurveTo(x, y, x + rad, y);
+      ctx.closePath();
+    }
+
+    function stopGoldRushLoop() {
+      if (grEng.raf) { cancelAnimationFrame(grEng.raf); grEng.raf = 0; }
+      stopGrMusic();
+      grEng.running = false;
+      grEng.paused = false;
+    }
+
+    function abandonActiveGoldRushIfNeeded() {
+      if (grEng.running && grEng.sessionId) {
+        var sid = grEng.sessionId;
+        grEng.sessionId = null;
+        api('/api/game/abandon', 'POST', { sessionId: sid }).then(function(res) {
+          if (res && res.gameState) state.gameData = res.gameState;
+        }).catch(function() {});
+      }
+    }
+
+    function toggleGameMute() {
+      state.gameMuted = !state.gameMuted;
+      try { localStorage.setItem('hert_game_muted', state.gameMuted ? '1' : '0'); } catch (e) {}
+      if (state.gameMuted) stopGrMusic();
+      else if (grEng.running && !grEng.paused && state.gameMusic) startGrMusic();
+      render();
+    }
+
+    function toggleGameMusic() {
+      state.gameMusic = !state.gameMusic;
+      try { localStorage.setItem('hert_game_music', state.gameMusic ? '1' : '0'); } catch (e) {}
+      if (!state.gameMusic) stopGrMusic();
+      else if (grEng.running && !grEng.paused && !state.gameMuted) startGrMusic();
+      render();
+    }
+
+    function toggleGameVib() {
+      state.gameVib = !state.gameVib;
+      try { localStorage.setItem('hert_game_vib', state.gameVib ? '1' : '0'); } catch (e) {}
+      if (state.gameVib) vibeMs(18);
+      render();
+    }
+
+    function grBurst(x, y, color, count) {
+      for (var bi = 0; bi < count; bi++) {
+        if (grEng.parts.length >= 60) grEng.parts.shift();
+        var ang = (Math.PI * 2 * bi) / count + Math.random() * 0.4;
+        var spd = 45 + Math.random() * 115;
+        grEng.parts.push({ x: x, y: y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd - 35, life: 0.48, maxLife: 0.48, r: 2 + Math.random() * 2.5, color: color });
+      }
+    }
+
+    function grPopText(x, y, label, color) {
+      if (grEng.texts.length >= 16) grEng.texts.shift();
+      grEng.texts.push({ x: x, y: y, label: label, color: color, life: 0.72, maxLife: 0.72 });
+    }
+
+    function updateGrHud() {
+      var hs = document.getElementById('gr-hud-score'); if (hs) hs.textContent = grEng.score + ' pts';
+      var hc = document.getElementById('gr-hud-coins'); if (hc) hc.textContent = '🪙 ' + grEng.coins;
+      var hl = document.getElementById('gr-hud-lvl'); if (hl) hl.textContent = 'Lv.' + grEng.level + '/50';
+      var hm = document.getElementById('gr-hud-combo');
+      if (hm) {
+        var mult = Math.min(5, 1 + Math.floor(grEng.combo / 5));
+        hm.textContent = grEng.combo >= 2 ? 'x' + mult + '🔥' : '';
+        hm.style.color = grEng.combo >= 3 ? '#FDE047' : '#8E9D96';
+      }
+      var hlv = document.getElementById('gr-hud-lives');
+      if (hlv) hlv.textContent = '♥♥♥'.slice(0, Math.max(0, grEng.lives)) || '✕';
+    }
+
+    function bindGoldRushCanvas() {
+      var c = document.getElementById('gr-canvas');
+      if (!c) { stopGoldRushLoop(); return; }
+      try {
+        var ctx = c.getContext('2d');
+        if (!ctx) throw new Error('2D canvas unavailable on this device.');
+        var W = 360, H = 390, PW = 68, PH = 28;
+        var dpr = Math.min(window.devicePixelRatio || 1, 2);
+        c.width = W * dpr; c.height = H * dpr;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        function handlePtr(cx) {
+          if (!grEng.running || grEng.paused) return;
+          var r = c.getBoundingClientRect();
+          if (r.width <= 0) return;
+          var nx = ((cx - r.left) / r.width) * W;
+          grEng.tx = Math.max(PW / 2 + 8, Math.min(W - PW / 2 - 8, nx));
+        }
+        c.onpointerdown = function(e) { handlePtr(e.clientX); };
+        c.onpointermove = function(e) { if (e.buttons > 0 || e.pointerType === 'touch') handlePtr(e.clientX); };
+        c.ontouchstart = function(e) { if (e.touches && e.touches[0]) handlePtr(e.touches[0].clientX); };
+        c.ontouchmove = function(e) { if (e.touches && e.touches[0]) handlePtr(e.touches[0].clientX); };
+
+        if (grEng.raf) cancelAnimationFrame(grEng.raf);
+        function frame(now) {
+          if (state.tab !== 'game' || state.gameSub !== 'play') { grEng.raf = 0; return; }
+          try {
+            var dt = Math.min(0.05, Math.max(0.001, (now - (grEng.lastT || now)) / 1000));
+            grEng.lastT = now;
+            grEng.lanternT += dt;
+
+            ctx.save();
+            if (grEng.shake > 0) {
+              grEng.shake = Math.max(0, grEng.shake - dt * 28);
+              ctx.translate((Math.random() - 0.5) * grEng.shake, (Math.random() - 0.5) * grEng.shake);
+            }
+
+            // Gold Mine Cavern Backdrop
+            var bg = ctx.createLinearGradient(0, 0, 0, H);
+            bg.addColorStop(0, '#090705'); bg.addColorStop(0.55, '#130E07'); bg.addColorStop(1, '#1C1408');
+            ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+            // Timber beams & cavern arch
+            ctx.fillStyle = '#26190C';
+            ctx.fillRect(0, 0, 14, H); ctx.fillRect(W - 14, 0, 14, H);
+            ctx.fillRect(0, 0, W, 12);
+            // Warm flickering lanterns
+            var flicker = 0.72 + Math.sin(grEng.lanternT * 7.5) * 0.14;
+            var lg1 = ctx.createRadialGradient(28, 38, 2, 28, 38, 80);
+            lg1.addColorStop(0, 'rgba(255,200,70,' + (0.28 * flicker) + ')'); lg1.addColorStop(1, 'rgba(255,200,70,0)');
+            ctx.fillStyle = lg1; ctx.fillRect(0, 0, 120, 130);
+            var lg2 = ctx.createRadialGradient(W - 28, 38, 2, W - 28, 38, 80);
+            lg2.addColorStop(0, 'rgba(255,200,70,' + (0.28 * flicker) + ')'); lg2.addColorStop(1, 'rgba(255,200,70,0)');
+            ctx.fillStyle = lg2; ctx.fillRect(W - 120, 0, 120, 130);
+            ctx.fillStyle = '#FCD34D';
+            ctx.beginPath(); ctx.arc(28, 36, 4.5, 0, Math.PI * 2); ctx.arc(W - 28, 36, 4.5, 0, Math.PI * 2); ctx.fill();
+
+            // Shimmering background gold veins
+            ctx.fillStyle = 'rgba(212,175,55,0.12)';
+            ctx.fillRect(60, 72, 18, 5); ctx.fillRect(285, 118, 22, 5); ctx.fillRect(92, 210, 14, 4);
+            // Mine track rail
+            ctx.fillStyle = 'rgba(212,175,55,0.22)';
+            ctx.fillRect(14, H - 14, W - 28, 3);
+
+            // Floating cavern dust motes
+            for (var di = 0; di < grEng.dust.length; di++) {
+              var m = grEng.dust[di];
+              m.y += m.vy * dt;
+              if (m.y > H) { m.y = -4; m.x = 18 + Math.random() * (W - 36); }
+              ctx.fillStyle = 'rgba(245,212,113,' + m.a + ')';
+              ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2); ctx.fill();
+            }
+
+            if (grEng.running && !grEng.paused) {
+              var prevPx = grEng.px;
+              grEng.px += (grEng.tx - grEng.px) * Math.min(1, dt * 16);
+              var tilt = Math.max(-0.18, Math.min(0.18, (grEng.px - prevPx) * 0.02));
+              if (grEng.invuln > 0) grEng.invuln = Math.max(0, grEng.invuln - dt * 1000);
+              if (grEng.flash > 0) grEng.flash = Math.max(0, grEng.flash - dt * 2.5);
+
+              grEng.spawnT -= dt;
+              if (grEng.spawnT <= 0) {
+                var lvlRatio = (grEng.level - 1) / 49;
+                grEng.spawnT = Math.max(0.22, 0.65 - lvlRatio * 0.38) * (0.8 + Math.random() * 0.4);
+                var roll = Math.random();
+                var bombChance = Math.min(0.42, 0.16 + lvlRatio * 0.24);
+                var kind = 'coin';
+                if (roll < bombChance) kind = 'bomb';
+                else if (roll > 0.965) kind = 'chest';
+                else if (roll > 0.87) kind = 'gem';
+                var speed = (135 + lvlRatio * 185 + Math.random() * 45) * (kind === 'gem' ? 1.15 : kind === 'chest' ? 0.92 : 1);
+                grEng.ents.push({
+                  kind: kind, x: 26 + Math.random() * (W - 52), y: -22,
+                  vy: speed, r: kind === 'chest' ? 16 : 14, spin: Math.random() * 6.28
+                });
+              }
+
+              var by = H - 48;
+              var nextE = [];
+              var completedOutcome = null;
+              for (var i = 0; i < grEng.ents.length; i++) {
+                var e = grEng.ents[i];
+                e.y += e.vy * dt;
+                e.spin += dt * 6;
+                if (Math.abs(e.x - grEng.px) <= PW / 2 + 12 && Math.abs(e.y - (by + PH / 2)) <= PH / 2 + 12) {
+                  if (e.kind === 'coin' || e.kind === 'gem' || e.kind === 'chest') {
+                    var coinGain = e.kind === 'chest' ? 5 : (e.kind === 'gem' ? 3 : 1);
+                    grEng.coins += coinGain;
+                    grEng.combo += 1;
+                    if (grEng.combo > grEng.maxCombo) grEng.maxCombo = grEng.combo;
+                    if (e.kind === 'chest') {
+                      grEng.chests += 1;
+                      if (grEng.lives < 3) grEng.lives += 1;
+                      grBurst(e.x, e.y, '#FDE047', 14);
+                      grPopText(e.x, e.y - 10, '+5 COINS +1♥', '#FDE047');
+                      sfx(659, 0.18, 'sine', 1318, 0.16);
+                      vibeMs(25);
+                    } else if (e.kind === 'gem') {
+                      grBurst(e.x, e.y, '#34D399', 10);
+                      grPopText(e.x, e.y - 8, '+3 GEM', '#34D399');
+                      sfx(1046, 0.1, 'triangle', 1568, 0.14);
+                      vibeMs(14);
+                    } else {
+                      var cm = Math.min(5, 1 + Math.floor(grEng.combo / 5));
+                      grBurst(e.x, e.y, '#F5D471', 7);
+                      grPopText(e.x, e.y - 6, cm > 1 ? '+' + coinGain + ' x' + cm : '+1', '#F5D471');
+                      sfx(880 + Math.min(300, grEng.combo * 16), 0.08, 'triangle', 1320, 0.12);
+                      vibeMs(8);
+                    }
+                    var nl = Math.min(50, Math.floor(grEng.coins / 8) + 1);
+                    if (nl > grEng.level) {
+                      grEng.level = nl;
+                      grPopText(W / 2, H / 2 - 20, 'LEVEL ' + nl + '!', '#34D399');
+                      sfx(660, 0.18, 'sine', 1175, 0.16);
+                    }
+                    grEng.score = grEng.coins * 10 + (grEng.level - 1) * 50 + grEng.dodged * 2 + grEng.maxCombo * 5 + grEng.chests * 50;
+                    updateGrHud();
+                    if (grEng.coins >= 400) {
+                      grEng.level = 50;
+                      completedOutcome = 'victory';
+                    }
+                  } else if (grEng.invuln <= 0) {
+                    grEng.lives -= 1; grEng.invuln = 950; grEng.combo = 0; grEng.shake = 10; grEng.flash = 0.7;
+                    grBurst(e.x, e.y, '#EF4444', 12);
+                    grPopText(e.x, e.y - 10, 'BOOM! -1♥', '#FCA5A5');
+                    sfx(170, 0.22, 'sawtooth', 60, 0.18);
+                    vibeMs(45);
+                    updateGrHud();
+                    if (grEng.lives <= 0) { completedOutcome = 'gameover'; }
+                  }
+                  if (completedOutcome) break;
+                  continue;
+                }
+                if (e.y > H + 24) {
+                  if (e.kind === 'bomb') {
+                    grEng.dodged += 1;
+                    grEng.score = grEng.coins * 10 + (grEng.level - 1) * 50 + grEng.dodged * 2 + grEng.maxCombo * 5 + grEng.chests * 50;
+                    updateGrHud();
+                  }
+                  continue;
+                }
+                nextE.push(e);
+              }
+              grEng.ents = nextE;
+              if (completedOutcome) { finishGoldRushRun(completedOutcome); }
+            }
+
+            // Draw Falling Entities
+            for (var j = 0; j < grEng.ents.length; j++) {
+              var ent = grEng.ents[j];
+              ctx.save(); ctx.translate(ent.x, ent.y);
+              if (ent.kind === 'coin') {
+                var sx = Math.max(0.28, Math.abs(Math.cos(ent.spin)));
+                ctx.scale(sx, 1);
+                ctx.fillStyle = '#D4AF37'; ctx.beginPath(); ctx.arc(0, 0, ent.r, 0, Math.PI * 2); ctx.fill();
+                ctx.strokeStyle = '#FFF0B3'; ctx.lineWidth = 2; ctx.stroke();
+                ctx.fillStyle = '#0B0803'; ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+                ctx.fillText('H', 0, 1);
+              } else if (ent.kind === 'gem') {
+                ctx.rotate(Math.sin(ent.spin * 0.5) * 0.2);
+                ctx.fillStyle = '#10B981';
+                ctx.beginPath(); ctx.moveTo(0, -14); ctx.lineTo(12, 0); ctx.lineTo(0, 14); ctx.lineTo(-12, 0); ctx.closePath(); ctx.fill();
+                ctx.strokeStyle = '#A7F3D0'; ctx.lineWidth = 2; ctx.stroke();
+              } else if (ent.kind === 'chest') {
+                ctx.fillStyle = '#92400E';
+                drawGrRoundedRect(ctx, -15, -11, 30, 22, 4); ctx.fill();
+                ctx.strokeStyle = '#FCD34D'; ctx.lineWidth = 2.2; ctx.stroke();
+                ctx.fillStyle = '#FCD34D'; ctx.fillRect(-15, -2, 30, 4);
+                ctx.fillRect(-3, -4, 6, 8);
+              } else {
+                ctx.fillStyle = '#1C1917'; ctx.beginPath(); ctx.arc(0, 0, ent.r, 0, Math.PI * 2); ctx.fill();
+                ctx.strokeStyle = '#EF4444'; ctx.lineWidth = 2.2; ctx.stroke();
+                ctx.fillStyle = '#F59E0B'; ctx.fillRect(-2, -ent.r - 4, 4, 5);
+                ctx.fillStyle = '#FCA5A5'; ctx.font = 'bold 10px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+                ctx.fillText('TNT', 0, 1);
+              }
+              ctx.restore();
+            }
+
+            // Spark Particles
+            var nextP = [];
+            for (var pi = 0; pi < grEng.parts.length; pi++) {
+              var pt = grEng.parts[pi];
+              pt.life -= dt;
+              if (pt.life <= 0) continue;
+              pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 180 * dt;
+              ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
+              ctx.fillStyle = pt.color;
+              ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2); ctx.fill();
+              nextP.push(pt);
+            }
+            ctx.globalAlpha = 1;
+            grEng.parts = nextP;
+
+            // Floating Score Texts
+            var nextT = [];
+            for (var ti = 0; ti < grEng.texts.length; ti++) {
+              var txObj = grEng.texts[ti];
+              txObj.life -= dt;
+              if (txObj.life <= 0) continue;
+              txObj.y -= 32 * dt;
+              ctx.globalAlpha = Math.max(0, txObj.life / txObj.maxLife);
+              ctx.fillStyle = txObj.color;
+              ctx.font = 'bold 12px monospace'; ctx.textAlign = 'center';
+              ctx.fillText(txObj.label, txObj.x, txObj.y);
+              nextT.push(txObj);
+            }
+            ctx.globalAlpha = 1;
+            grEng.texts = nextT;
+
+            // Gold Mine Cart Basket
+            var byPos = H - 48;
+            if (grEng.invuln <= 0 || Math.floor(grEng.invuln / 90) % 2 === 0) {
+              ctx.save();
+              ctx.translate(grEng.px, byPos + PH / 2);
+              ctx.rotate(grEng.running && !grEng.paused ? Math.max(-0.14, Math.min(0.14, (grEng.tx - grEng.px) * 0.004)) : 0);
+              ctx.fillStyle = '#D4AF37';
+              drawGrRoundedRect(ctx, -PW / 2 - 4, -PH / 2, PW + 8, 8, 4);
+              ctx.fill();
+              ctx.fillStyle = '#5C440E';
+              ctx.beginPath();
+              ctx.moveTo(-PW / 2 + 2, -PH / 2 + 8);
+              ctx.lineTo(PW / 2 - 2, -PH / 2 + 8);
+              ctx.lineTo(PW / 2 - 8, PH / 2);
+              ctx.lineTo(-PW / 2 + 8, PH / 2);
+              ctx.closePath();
+              ctx.fill();
+              ctx.strokeStyle = '#FFF0B3'; ctx.lineWidth = 1.6; ctx.stroke();
+              ctx.fillStyle = '#FFF0B3'; ctx.font = 'bold 10px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+              ctx.fillText('HERT', 0, 4);
+              ctx.restore();
+            }
+
+            if (grEng.flash > 0) {
+              ctx.fillStyle = 'rgba(239,68,68,' + (grEng.flash * 0.35) + ')';
+              ctx.fillRect(0, 0, W, H);
+            }
+            ctx.restore();
+
+            grEng.raf = requestAnimationFrame(frame);
+          } catch (loopErr) {
+            state.grCanvasError = loopErr && loopErr.message ? loopErr.message : 'Animation loop failed.';
+            stopGoldRushLoop();
+            render();
+          }
+        }
+        grEng.raf = requestAnimationFrame(frame);
+      } catch (initErr) {
+        state.grCanvasError = initErr && initErr.message ? initErr.message : 'Canvas failed to initialize.';
+        stopGoldRushLoop();
+      }
+    }
+
+    function togglePauseGoldRush() {
+      if (state.gamePhase === 'PLAYING') {
+        grEng.paused = true;
+        state.gamePhase = 'PAUSED';
+        render();
+      } else if (state.gamePhase === 'PAUSED') {
+        grEng.paused = false;
+        grEng.lastT = performance.now();
+        state.gamePhase = 'PLAYING';
+        render();
+      }
+    }
+
+    function restartGoldRushRun() {
+      abandonActiveGoldRushIfNeeded();
+      startGoldRushRun();
+    }
+
+    function startGoldRushRun() {
+      api('/api/game/start', 'POST').then(function(res) {
+        state.gameData = res.gameState;
+        state.lastRunResult = null;
+        state.grCanvasError = null;
+        state.gamePhase = 'PLAYING';
+        grEng.sessionId = res.sessionId;
+        grEng.running = true; grEng.paused = false; grEng.startedAt = Date.now(); grEng.lastT = performance.now();
+        grEng.px = 180; grEng.tx = 180; grEng.coins = 0; grEng.chests = 0; grEng.combo = 0; grEng.maxCombo = 0;
+        grEng.score = 0; grEng.level = 1; grEng.lives = 3; grEng.dodged = 0;
+        grEng.ents = []; grEng.parts = []; grEng.texts = []; grEng.invuln = 0; grEng.flash = 0; grEng.shake = 0; grEng.spawnT = 0.15;
+        startGrMusic();
+        render();
+      }).catch(function(e) { showToast(e.message); });
+    }
+    function finishGoldRushRun(outcome) {
+      grEng.running = false;
+      grEng.paused = false;
+      stopGrMusic();
+      state.gamePhase = outcome === 'victory' ? 'VICTORY' : 'GAME_OVER';
+      if (outcome === 'victory') sfx(659, 0.35, 'sine', 1568, 0.18);
+      else sfx(220, 0.3, 'sawtooth', 90, 0.14);
+      var sid = grEng.sessionId; grEng.sessionId = null;
+      if (!sid) { render(); return; }
+      api('/api/game/finish', 'POST', {
+        sessionId: sid, coinsCollected: grEng.coins, chestsCollected: grEng.chests, maxCombo: grEng.maxCombo,
+        levelReached: grEng.level, obstaclesDodged: grEng.dodged, outcome: outcome || 'gameover',
+        durationMs: Math.max(2000, Date.now() - grEng.startedAt)
+      }).then(function(res) {
+        state.gameData = res.gameState; state.data = res.payload;
+        state.lastRunResult = {
+          coins: grEng.coins, chests: grEng.chests, maxCombo: grEng.maxCombo, level: grEng.level,
+          score: res.runScore || grEng.score, rewardCents: res.rewardCents,
+          starterBonusCents: res.starterBonusCents || 0, message: res.message
+        };
+        render();
+      }).catch(function(e) {
+        state.lastRunResult = { coins: grEng.coins, chests: grEng.chests, maxCombo: grEng.maxCombo, level: grEng.level, score: grEng.score, rewardCents: 0, starterBonusCents: 0, message: e.message };
+        render();
+      });
+    }
+    function payStatusLabel(st) {
+      if (st === 'confirmed') return 'Successful';
+      if (st === 'failed') return 'Failed';
+      if (st === 'pending') return 'Pending Confirmation';
+      return 'Waiting for Approval';
+    }
+    function getConnectedTonAddr() {
+      if (tonConnectUI && tonConnectUI.account && tonConnectUI.account.address) return tonConnectUI.account.address;
+      if (state.data && state.data.wallet && state.data.wallet.connected && state.data.wallet.address) return state.data.wallet.address;
+      return '';
+    }
+    function openTierPayModal(tierId) {
+      state.gameModalTierId = tierId;
+      state.gameModalOrderId = null;
+      renderGamePayModal();
+      openModal('game-pay-modal');
+    }
+    function openGamePayModal(orderId) {
+      state.gameModalOrderId = orderId;
+      var gd = state.gameData;
+      var ord = gd && gd.payments ? gd.payments.find(function(p) { return p.id === orderId; }) : null;
+      state.gameModalTierId = ord ? ord.tierId : state.gameModalTierId;
+      renderGamePayModal();
+      openModal('game-pay-modal');
+    }
+    function closeGamePayModal() {
+      state.gameModalOrderId = null;
+      state.gameModalTierId = null;
+      state.gamePayBusy = false;
+      closeModal('game-pay-modal');
+    }
+    function renderGamePayModal() {
+      var box = document.getElementById('game-pay-modal-body');
+      var gd = state.gameData;
+      if (!box || !gd || (!state.gameModalOrderId && !state.gameModalTierId)) return;
+      var sel = state.gameModalOrderId ? (gd.payments || []).find(function(p) { return p.id === state.gameModalOrderId; }) : null;
+      var tierId = sel ? sel.tierId : state.gameModalTierId;
+      var tier = (gd.paymentTiers || []).find(function(t) { return t.id === tierId; });
+      if (!tier) { closeGamePayModal(); return; }
+
+      var connAddr = getConnectedTonAddr();
+      var usdtAmt = (Number((sel ? sel.expectedNanoUsdt : tier.expectedNanoUsdt) || '0') / 1000000).toFixed(2);
+      var st = sel ? sel.status : null;
+      var stLabel = st ? payStatusLabel(st) : 'Ready';
+      var stColor = st === 'confirmed' ? '#34D399' : st === 'failed' ? '#FCA5A5' : '#F5D471';
+
+      var body = '<div class="row" style="margin-bottom:10px;border-bottom:1px solid var(--border);padding-bottom:10px;">' +
+        '<div><span class="muted" style="font-size:10px;">' + (sel ? 'ORDER #' + escHtml(sel.paymentMemo) : 'USDT ON TON NETWORK') + '</span><h3 class="font-display" style="margin:2px 0 0;font-size:16px;">' + escHtml(tier.name) + '</h3></div>' +
+        '<button class="btn-dark" style="padding:5px 10px;" onclick="closeGamePayModal()">✕</button>' +
+      '</div>' +
+      '<div class="mine-box" style="margin-bottom:10px;">' +
+        '<div class="row"><span class="muted">Package Price:</span><strong class="font-mono" style="color:#F5D471;">' + usdtAmt + ' USDT</strong></div>' +
+        '<div class="row" style="margin-top:6px;"><span class="muted">Bonus Credited:</span><strong style="color:#34D399;">+' + fmt(tier.bonusHertCents) + ' HERT &amp; +' + tier.extraRuns + ' Plays</strong></div>' +
+        '<div class="row" style="margin-top:6px;"><span class="muted">Network:</span><strong style="color:#60A5FA;">Official USDT (TON)</strong></div>' +
+        '<div class="row" style="margin-top:6px;"><span class="muted">Payment Status:</span><span class="badge ' + (st==='confirmed'?'badge-green':'') + '" style="color:' + stColor + ';">' + stLabel + '</span></div>' +
+      '</div>';
+
+      if (st === 'confirmed' && sel) {
+        body += '<div class="mine-box" style="border-color:rgba(16,185,129,0.4);background:#0C1914;">' +
+          '<p style="color:#34D399;font-size:12px;font-weight:700;margin:0;">✓ Payment Successful! Credited +' + fmt(sel.bonusHertCents) + ' HERT &amp; +' + sel.bonusRuns + ' plays.</p>' +
+        '</div>';
+      } else if (!connAddr) {
+        body += '<div class="mine-box" style="margin-bottom:10px;">' +
+          '<p class="muted" style="margin:0 0 10px;">Connect your TON wallet (Tonkeeper, Telegram Wallet, or MyTonWallet) to approve USDT payment directly inside your wallet.</p>' +
+          '<button class="btn-ton btn-full" onclick="openTonConnect()">💎 Connect Wallet</button>' +
+        '</div>';
+      } else {
+        body += '<div class="mine-box" style="margin-bottom:10px;">' +
+          '<div class="row"><span class="muted" style="font-size:11px;">Connected Wallet:</span><strong class="font-mono" style="color:#34D399;font-size:11px;">' + shortAddr(connAddr) + '</strong></div>' +
+        '</div>';
+        if (st === 'pending' && sel) {
+          body += '<button class="btn-gold btn-full" onclick="verifyPendingOrder(&#39;' + sel.id + '&#39;)">' + (state.gamePayBusy ? 'Checking TON Blockchain...' : 'Check Blockchain Confirmation') + '</button>';
+        } else {
+          body += '<button class="btn-ton btn-full" onclick="payWithConnectedWallet(&#39;' + tier.id + '&#39;)"' + (state.gamePayBusy ? ' disabled' : '') + '>' +
+            (state.gamePayBusy ? 'Waiting for Wallet Approval...' : '💎 Pay with Connected Wallet (' + usdtAmt + ' USDT)') +
+          '</button>';
+        }
+        if (sel && sel.failureReason) {
+          body += '<p style="color:#FCA5A5;font-size:11px;margin-top:8px;">' + escHtml(sel.failureReason) + '</p>';
+        }
+        body += '<p class="muted" style="font-size:10px;margin-top:8px;">Rewards credit automatically only after verified on-chain TON USDT confirmation.</p>';
+      }
+      box.innerHTML = body;
+    }
+    function pollOrderVerification(orderId, attempt) {
+      if (attempt > 6 || !state.gameModalOrderId) return;
+      api('/api/game/payments/verify', 'POST', { orderId: orderId }).then(function(res) {
+        state.gameData = res.gameState;
+        if (res.payload) state.data = res.payload;
+        renderGamePayModal();
+        render();
+        if (res.status === 'confirmed') {
+          sfx(1046, 0.18, 'sine', 1568);
+          showToast(res.message);
+        } else if (res.status === 'pending' && state.gameModalOrderId === orderId) {
+          setTimeout(function() { pollOrderVerification(orderId, attempt + 1); }, 5000);
+        }
+      }).catch(function(e) {
+        api('/api/game/state').then(function(gd) {
+          state.gameData = gd;
+          renderGamePayModal();
+          render();
+        }).catch(function() {});
+      });
+    }
+    function verifyPendingOrder(orderId) {
+      state.gamePayBusy = true;
+      renderGamePayModal();
+      api('/api/game/payments/verify', 'POST', { orderId: orderId }).then(function(res) {
+        state.gamePayBusy = false;
+        state.gameData = res.gameState;
+        if (res.payload) state.data = res.payload;
+        renderGamePayModal();
+        showToast(res.message);
+        render();
+      }).catch(function(e) {
+        state.gamePayBusy = false;
+        showToast(e.message);
+        api('/api/game/state').then(function(gd) {
+          state.gameData = gd;
+          renderGamePayModal();
+          render();
+        }).catch(function() {});
+      });
+    }
+    function payWithConnectedWallet(tierId) {
+      if (state.gamePayBusy) return;
+      var connAddr = getConnectedTonAddr();
+      if (!connAddr || !tonConnectUI || !tonConnectUI.connected) {
+        openTonConnect();
+        return;
+      }
+      state.gamePayBusy = true;
+      renderGamePayModal();
+      var activeOrderId = null;
+      api('/api/game/payments/create', 'POST', { tierId: tierId, senderAddress: connAddr }).then(function(res) {
+        state.gameData = res.gameState;
+        activeOrderId = res.payment.id;
+        state.gameModalOrderId = activeOrderId;
+        renderGamePayModal();
+        if (!res.payment.tonConnectTx) throw new Error('Payment transaction payload missing.');
+        return tonConnectUI.sendTransaction(res.payment.tonConnectTx);
+      }).then(function(txRes) {
+        return api('/api/game/payments/verify', 'POST', { orderId: activeOrderId, boc: txRes && txRes.boc ? txRes.boc : '' });
+      }).then(function(vRes) {
+        state.gamePayBusy = false;
+        state.gameData = vRes.gameState;
+        if (vRes.payload) state.data = vRes.payload;
+        renderGamePayModal();
+        render();
+        if (vRes.status === 'confirmed') {
+          sfx(1046, 0.18, 'sine', 1568);
+          showToast(vRes.message);
+        } else if (vRes.status === 'pending') {
+          showToast(vRes.message);
+          setTimeout(function() { pollOrderVerification(activeOrderId, 1); }, 5000);
+        }
+      }).catch(function(err) {
+        state.gamePayBusy = false;
+        var msg = (err && err.message) ? err.message : 'Transaction rejected or cancelled.';
+        if (activeOrderId) {
+          api('/api/game/payments/cancel', 'POST', { orderId: activeOrderId, reason: msg }).then(function(cRes) {
+            state.gameData = cRes.gameState;
+            renderGamePayModal();
+            render();
+          }).catch(function() {
+            api('/api/game/state').then(function(gd) { state.gameData = gd; renderGamePayModal(); render(); }).catch(function() {});
+          });
+        } else {
+          renderGamePayModal();
+        }
+        showToast(msg);
+      });
+    }
+
     window.addEventListener('hashchange', function() {
-      if ((window.location.hash || '').toLowerCase().indexOf('admin') !== -1) switchTab('admin');
+      var h = (window.location.hash || '').toLowerCase();
+      if (h.indexOf('admin') !== -1) switchTab('admin');
+      else if (h.indexOf('game') !== -1) switchTab('game');
     });
 
     setInterval(function() {
@@ -2379,8 +4820,8 @@ const APP_HTML = `<!doctype html>
         var total = Math.max(60000, s.endsAt - s.startedAt);
         s.progressPercent = Math.min(100, (elapsed / total) * 100);
         s.accruedCents = Math.floor((s.rateCentsPerHour * (total / 3600000)) * Math.min(1, elapsed / total));
-        s.canClaim = elapsed >= 60000;
-        s.unlockRemainingSec = Math.max(0, Math.ceil((60000 - elapsed) / 1000));
+        s.canClaim = elapsed >= total;
+        s.unlockRemainingSec = Math.max(0, Math.ceil(s.remainingMs / 1000));
         render();
       }
     }, 1000);
