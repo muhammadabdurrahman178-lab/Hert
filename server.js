@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import pg from 'pg';
 import { Address, Cell, beginCell } from '@ton/core';
@@ -355,11 +357,138 @@ function indexUser(user) {
   }
 }
 
+function getSessionSecret() {
+  return (
+    process.env.SESSION_SECRET ||
+    process.env.ADMIN_DASHBOARD_TOKEN ||
+    BOT_TOKEN ||
+    process.env.DATABASE_URL ||
+    'hert_persistent_session_secret_v1'
+  );
+}
+
+function createSignedSessionToken(userId, telegramId) {
+  const payload = Buffer.from(
+    JSON.stringify({ uid: String(userId), tid: String(telegramId), iat: Date.now() })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('base64url');
+  return `hert_s1.${payload}.${sig}`;
+}
+
+function verifySignedSessionToken(token) {
+  if (!token || typeof token !== 'string' || !token.startsWith('hert_s1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, payload, sig] = parts;
+  const expected = crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('base64url');
+  if (sig !== expected) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return parsed && parsed.uid ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function persistSessionToDb(token, user) {
+  sessionsMap.set(token, user.id);
+  const pool = getPgPool();
+  if (pool && user.id !== 'sandbox_guest') {
+    await pool.query(
+      `INSERT INTO user_sessions (token, user_id, telegram_id, created_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (token) DO UPDATE SET user_id = EXCLUDED.user_id, telegram_id = EXCLUDED.telegram_id`,
+      [token, user.id, user.telegramId, Date.now()]
+    ).catch((err) => console.warn('[HERT PG] session save notice:', err.message));
+  }
+  scheduleLocalSave();
+}
+
+const LOCAL_STATE_FILE = path.join(process.cwd(), '.hert-local-state.json');
+let localSaveTimer = null;
+
+function saveLocalStateSync() {
+  if (getPgPool()) return;
+  try {
+    const uniqueUsers = Array.from(new Set(usersMap.values())).filter((u) => u && u.id !== 'sandbox_guest');
+    const state = {
+      savedAt: Date.now(),
+      guestUser,
+      users: uniqueUsers,
+      sessions: Array.from(sessionsMap.entries()),
+      gameSessions: Array.from(gameSessionsMap.values()).slice(0, 1000),
+      gamePayments: Array.from(gamePaymentsMap.values()).slice(0, 1000),
+      gameRewardLedger: gameRewardLedger.slice(0, 1000),
+      usedPaymentTxHashes: Array.from(usedPaymentTxHashes),
+      adminSnapshots: adminSnapshots.slice(0, 50),
+    };
+    const tmpFile = `${LOCAL_STATE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(state), 'utf8');
+    fs.renameSync(tmpFile, LOCAL_STATE_FILE);
+  } catch (err) {
+    console.warn('[HERT Local] Save warning:', err.message);
+  }
+}
+
+function scheduleLocalSave() {
+  if (getPgPool()) return;
+  if (localSaveTimer) {
+    clearTimeout(localSaveTimer);
+    localSaveTimer = null;
+  }
+  saveLocalStateSync();
+}
+
+function loadLocalStateSync() {
+  if (getPgPool() || !fs.existsSync(LOCAL_STATE_FILE)) return;
+  try {
+    const raw = fs.readFileSync(LOCAL_STATE_FILE, 'utf8');
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (data.guestUser && typeof data.guestUser.pointsCents === 'number') {
+      Object.assign(guestUser, data.guestUser);
+    }
+    if (Array.isArray(data.users)) {
+      for (const u of data.users) {
+        if (u && u.id && u.telegramId) indexUser(u);
+      }
+    }
+    if (Array.isArray(data.sessions)) {
+      for (const [tok, uid] of data.sessions) {
+        if (tok && uid) sessionsMap.set(tok, uid);
+      }
+    }
+    if (Array.isArray(data.gameSessions)) {
+      for (const gs of data.gameSessions) {
+        if (gs && gs.id) gameSessionsMap.set(gs.id, gs);
+      }
+    }
+    if (Array.isArray(data.gamePayments)) {
+      for (const gp of data.gamePayments) {
+        if (gp && gp.id) gamePaymentsMap.set(gp.id, gp);
+      }
+    }
+    if (Array.isArray(data.gameRewardLedger)) {
+      gameRewardLedger.push(...data.gameRewardLedger);
+    }
+    if (Array.isArray(data.usedPaymentTxHashes)) {
+      for (const h of data.usedPaymentTxHashes) usedPaymentTxHashes.add(h);
+    }
+    if (Array.isArray(data.adminSnapshots)) {
+      adminSnapshots.push(...data.adminSnapshots);
+    }
+    console.log(`[HERT Local] Restored ${new Set(usersMap.values()).size} local user(s) from disk.`);
+  } catch (err) {
+    console.warn('[HERT Local] Load warning:', err.message);
+  }
+}
+
 let dbLoadPromise = null;
 async function initAndLoadDb() {
   const pool = getPgPool();
   if (!pool) {
-    console.log('[HERT] No PostgreSQL DATABASE_URL found — running in-memory.');
+    console.log('[HERT] No PostgreSQL DATABASE_URL found — using local persistent state file (.hert-local-state.json).');
+    loadLocalStateSync();
     return;
   }
   try {
@@ -489,6 +618,13 @@ async function initAndLoadDb() {
         amount_cents BIGINT NOT NULL,
         balance_after_cents BIGINT NOT NULL,
         ref_id TEXT,
+        created_at BIGINT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        telegram_id TEXT,
         created_at BIGINT NOT NULL
       );
     `).catch((e) => console.warn('[HERT PG] Migration notice:', e.message));
@@ -734,17 +870,28 @@ async function initAndLoadDb() {
         });
       }
     } catch {}
+
+    try {
+      const usRes = await pool.query('SELECT token, user_id, telegram_id FROM user_sessions');
+      for (const row of usRes.rows) {
+        const u = usersMap.get(String(row.user_id)) || usersMap.get(String(row.telegram_id || '')) || usersMap.get('user_' + String(row.telegram_id || ''));
+        if (u && row.token) {
+          sessionsMap.set(row.token, u.id);
+        }
+      }
+    } catch {}
   } catch (err) {
     console.warn('[HERT PG] Load warning:', err.message);
   }
 }
 
 async function saveUserToDb(user) {
+  scheduleLocalSave();
   const pool = getPgPool();
   if (!pool || user.id === 'sandbox_guest') return;
   const gr = ensureGoldRush(user);
   try {
-    await pool.query(
+    const updRes = await pool.query(
       `UPDATE users
        SET points_cents = $1,
            points = $2,
@@ -808,23 +955,37 @@ async function saveUserToDb(user) {
         Boolean(user.referralRewarded),
       ]
     );
-  } catch (err) {
-    try {
+    if (updRes.rowCount === 0) {
+      await insertNewUserToDb(user);
       await pool.query(
-        'UPDATE users SET points = $1, points_cents = $2 WHERE CAST(telegram_id AS TEXT) = $3',
-        [Math.floor(user.pointsCents / 100), user.pointsCents, user.telegramId]
+        'UPDATE users SET points = $1, points_cents = $2, password_hash = COALESCE($3, password_hash) WHERE CAST(telegram_id AS TEXT) = $4',
+        [Math.floor(user.pointsCents / 100), user.pointsCents, user.passwordHash || null, user.telegramId]
+      ).catch(() => {});
+    }
+  } catch (err) {
+    console.warn('[HERT PG] saveUserToDb fallback:', err.message);
+    try {
+      const fb = await pool.query(
+        'UPDATE users SET points = $1, points_cents = $2, password_hash = COALESCE($3, password_hash) WHERE CAST(telegram_id AS TEXT) = $4',
+        [Math.floor(user.pointsCents / 100), user.pointsCents, user.passwordHash || null, user.telegramId]
       );
-    } catch {}
+      if (fb.rowCount === 0) {
+        await insertNewUserToDb(user);
+      }
+    } catch (err2) {
+      console.warn('[HERT PG] saveUserToDb error:', err2.message);
+    }
   }
 }
 
 async function insertNewUserToDb(user) {
+  scheduleLocalSave();
   const pool = getPgPool();
   if (!pool || user.id === 'sandbox_guest') return;
   try {
     await pool.query(
-      `INSERT INTO users (telegram_id, username, first_name, referral_code, referred_by, points, points_cents, total_mined_cents, completed_cycles, checkin_streak, created_at_ms, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 0, 1, $8, $8)
+      `INSERT INTO users (telegram_id, username, first_name, referral_code, referred_by, password_hash, points, points_cents, total_mined_cents, completed_cycles, checkin_streak, created_at_ms, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, 0, 1, $9, $9)
        ON CONFLICT (telegram_id) DO NOTHING`,
       [
         user.telegramId,
@@ -832,12 +993,14 @@ async function insertNewUserToDb(user) {
         user.firstName,
         user.referralCode,
         user.referredBy && /^\d+$/.test(user.referredBy) ? user.referredBy : null,
+        user.passwordHash || null,
         Math.floor(user.pointsCents / 100),
         user.pointsCents,
         user.createdAt,
       ]
     );
   } catch (err) {
+    console.warn('[HERT PG] insertNewUserToDb fallback:', err.message);
     try {
       await pool.query(
         'INSERT INTO users (telegram_id, username, points) VALUES ($1, $2, $3) ON CONFLICT (telegram_id) DO NOTHING',
@@ -988,6 +1151,15 @@ async function resolveUserFromReq(req) {
   if (tg) {
     const startCode = tg.startParam || hdrStartParam;
     let user = usersMap.get(tg.telegramId) || usersMap.get('user_' + tg.telegramId);
+    if (!user && tg.username) {
+      const byName = usersMap.get('uname:' + String(tg.username).toLowerCase());
+      if (byName && byName.id !== 'sandbox_guest' && byName.telegramId !== tg.telegramId) {
+        // Alias existing web-created username account to real Telegram ID without losing coins
+        usersMap.set(tg.telegramId, byName);
+        usersMap.set('user_' + tg.telegramId, byName);
+        user = byName;
+      }
+    }
     if (user) {
       let changed = false;
       if (tg.username && user.username !== tg.username) { user.username = tg.username; changed = true; }
@@ -1035,7 +1207,7 @@ async function resolveUserFromReq(req) {
     return user;
   }
 
-  // 2. Check Bearer session token (Web Login) for browser users
+  // 2. Check Bearer session token (Web Login — supports both in-memory/DB and signed stateless tokens across restarts)
   const auth = req.headers.authorization || '';
   if (auth.startsWith('Bearer ')) {
     const tok = auth.slice(7).trim();
@@ -1047,6 +1219,21 @@ async function resolveUserFromReq(req) {
       }
       return webUser;
     }
+    const verified = verifySignedSessionToken(tok);
+    if (verified) {
+      const webUser =
+        usersMap.get(verified.uid) ||
+        usersMap.get(String(verified.tid)) ||
+        usersMap.get('user_' + String(verified.tid));
+      if (webUser && webUser.id !== 'sandbox_guest') {
+        sessionsMap.set(tok, webUser.id);
+        if (hdrStartParam && !webUser.referredBy) {
+          await linkReferral(webUser, hdrStartParam, true);
+        }
+        return webUser;
+      }
+    }
+    if (tok) req._expiredWebToken = true;
   }
 
   return guestUser;
@@ -1208,7 +1395,11 @@ app.get('/tonconnect-manifest.json', (req, res) => {
 
 app.get('/api/dashboard', async (req, res) => {
   const user = await resolveUserFromReq(req);
-  res.json(buildPayload(user));
+  const payload = buildPayload(user);
+  if (req._expiredWebToken && user.id === 'sandbox_guest') {
+    payload.sessionExpired = true;
+  }
+  res.json(payload);
 });
 
 // Mining Start
@@ -1229,6 +1420,7 @@ app.post('/api/mining/start', async (req, res) => {
       [user.telegramId, now, now + CYCLE_MS, rate]
     ).catch(() => {});
   }
+  scheduleLocalSave();
   res.json(buildPayload(user));
 });
 
@@ -1462,7 +1654,15 @@ app.post('/api/auth/create-password', async (req, res) => {
   if (!identifier) return res.status(400).json({ error: 'Enter your Telegram username or numeric ID.' });
   if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
 
+  const tg = parseTelegramUser(req.headers['x-telegram-init-data'] || req.headers['x-telegram-webapp-data'] || '');
   let user = usersMap.get('uname:' + identifier) || usersMap.get(identifier) || usersMap.get('user_' + identifier);
+  if (!user && tg) {
+    user = usersMap.get(tg.telegramId) || usersMap.get('user_' + tg.telegramId);
+    if (user && !user.username && !/^\d+$/.test(identifier)) {
+      user.username = identifier;
+      indexUser(user);
+    }
+  }
   if (!user) {
     const tid = /^\d+$/.test(identifier) ? identifier : String(Math.floor(1000000000 + Math.random() * 8999999999));
     user = {
@@ -1501,8 +1701,8 @@ app.post('/api/auth/create-password', async (req, res) => {
     await saveUserToDb(user);
   }
 
-  const token = 'hert_' + crypto.randomBytes(16).toString('hex');
-  sessionsMap.set(token, user.id);
+  const token = createSignedSessionToken(user.id, user.telegramId);
+  await persistSessionToDb(token, user);
   res.json({ ok: true, token, payload: buildPayload(user) });
 });
 
@@ -1523,8 +1723,8 @@ app.post('/api/auth/login', async (req, res) => {
   if (user.passwordHash !== hashPassword(password)) {
     return res.status(401).json({ error: 'Incorrect password.' });
   }
-  const token = 'hert_' + crypto.randomBytes(16).toString('hex');
-  sessionsMap.set(token, user.id);
+  const token = createSignedSessionToken(user.id, user.telegramId);
+  await persistSessionToDb(token, user);
   res.json({ ok: true, token, payload: buildPayload(user) });
 });
 
@@ -3236,6 +3436,10 @@ const APP_HTML = `<!doctype html>
 
     function loadDashboard() {
       api('/api/dashboard').then(function(d) {
+        if (d && d.sessionExpired && d.isGuest) {
+          try { localStorage.removeItem('hert_token'); } catch (e) {}
+          showToast('Session expired after update — tap Web Login to restore your coins.');
+        }
         state.data = d;
         render();
       }).catch(function(e) {
