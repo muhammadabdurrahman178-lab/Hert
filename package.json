@@ -1,16 +1,16 @@
 {
-"name": "hert-mining-backend",
-"version": "1.0.0",
-"description": "HERT Mining Telegram backend",
-"main": "server.js",
-"scripts": {
-"start": "node server.js"
-},
-"engines": {
-"node": ">=20"
-},
-"dependencies": {
-"express": "^4.21.2",
-"pg": "^8.13.1"
-}
+  "name": "hert-mining-backend",
+  "version": "2.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@ton/core": "^0.63.1",
+    "express": "^4.21.2",
+    "pg": "^8.13.1"
+  }
 }
