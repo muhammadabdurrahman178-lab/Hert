@@ -5040,7 +5040,13 @@ const APP_HTML = `<!doctype html>
 </body>
 </html>`;
 
-app.get('*', (_req, res) => {
+app.use((req, res) => {
+  if (req.path.startsWith('/api/')) {
+    return res.status(404).json({ error: 'API endpoint not found.' });
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return res.status(404).end();
+  }
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
